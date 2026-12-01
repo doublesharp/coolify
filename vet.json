@@ -109,8 +109,8 @@
             "hash": "tree-v2:be1c2def5d70383bc18e9893861ecb3f4c0418961dc381549b583a187e6b8d33"
         },
         "laravel/framework": {
-            "version": "v12.70.1",
-            "hash": "tree-v2:887ff7aa405556b61e0ac51f27971b11c30f5072f83938595489fed6783f9804"
+            "version": "v12.71.0",
+            "hash": "tree-v2:4c789a3e0101e4785e7c669347a16725be54ec3190cbaae506c8ca2dc208eafc"
         },
         "laravel/horizon": {
             "version": "v5.50.0",
@@ -537,20 +537,20 @@
             "hash": "tree-v2:c0cb8d8344fdae5029d26bdf249f140beb07180652173fd91b992585c8380753"
         },
         "symfony/http-foundation": {
-            "version": "v7.4.20",
-            "hash": "tree-v2:6f0ed46431710070db850c88d9218344a14db9b33262bab8cd7a89c1b68696d6"
+            "version": "v7.4.25",
+            "hash": "tree-v2:6e73105a9c1647105e633e9e202a6313b4b3d85244335495e78fee74ef86de1e"
         },
         "symfony/http-kernel": {
-            "version": "v7.4.20",
-            "hash": "tree-v2:c304a88316c6d8ec8255aa9471c47973bcac5b28b042521e1bf2aec5ae0bb670"
+            "version": "v7.4.25",
+            "hash": "tree-v2:5984de34a162a3c1d805fc74e45ea20a6285fa5d740e04de00d09506e19e85c5"
         },
         "symfony/mailer": {
-            "version": "v7.4.19",
-            "hash": "tree-v2:a5b4eeb63c3601d56b876f7c331a2f5c8282fe5ad0cfcaca72af7db25ad823e5"
+            "version": "v7.4.24",
+            "hash": "tree-v2:5633d8d1bf1fc170787bb00cf37028c2befa0f361a393dc502ca6e2e5cdd7bb5"
         },
         "symfony/mime": {
-            "version": "v7.4.19",
-            "hash": "tree-v2:1e8a3ebeaabd6609d46b43ca7d92e2229ad4d7733292181792788556be171a54"
+            "version": "v7.4.24",
+            "hash": "tree-v2:f0e58d5568a705b9d35949116f1f3d719c94c591cbbd96607adf379aa9a52793"
         },
         "symfony/options-resolver": {
             "version": "v8.1.0",
@@ -617,8 +617,8 @@
             "hash": "tree-v2:5436ca31402054df5b2f0112afa655297032380d0db45baa946bad4253a8a324"
         },
         "symfony/routing": {
-            "version": "v7.4.20",
-            "hash": "tree-v2:19428320d0ea2565dc895a1d706d8c94497ccca8ffbff34422369fd3d9a828c2"
+            "version": "v7.4.24",
+            "hash": "tree-v2:76c6ea70a877310c0c4d244ce1ad19ab2f9e731003e90c32423d7adee0c62c48"
         },
         "symfony/serializer": {
             "version": "v8.1.8",
