@@ -31,7 +31,7 @@ beforeEach(function () {
     config(['app.maintenance.store' => 'array', 'cache.default' => 'array']);
     Bus::fake();
     Process::fake(fn () => Process::result(output: 'OK'));
-    InstanceSettings::forceCreate(['id' => 0]);
+    InstanceSettings::forceCreate(['id' => 0, 'is_api_enabled' => true]);
     $this->team = Team::factory()->create();
     $this->user = User::factory()->create();
     $this->team->members()->attach($this->user, ['role' => 'owner']);
@@ -187,6 +187,7 @@ test('returns 403 when a member tries to change mount access', function () {
 test('returns 403 when a read token tries to change mount access', function () {
     $storage = $this->application->persistentStorages()->create(['name' => 'data', 'mount_path' => '/data']);
     $token = $this->user->createToken('read-only-token', ['read']);
+    $token->accessToken->forceFill(['team_id' => $this->team->id])->save();
 
     $this->withToken($token->plainTextToken)->patchJson($this->endpoint, ['type' => 'persistent', 'uuid' => $storage->uuid, 'is_read_only' => true])->assertForbidden();
 
@@ -199,6 +200,7 @@ test('returns 404 when another team owns the application', function () {
     $team->members()->attach($user, ['role' => 'owner']);
     session(['currentTeam' => $team]);
     $token = $user->createToken('foreign-token', ['*']);
+    $token->accessToken->forceFill(['team_id' => $team->id])->save();
     $storage = $this->application->persistentStorages()->create(['name' => 'data', 'mount_path' => '/data']);
 
     $this->withToken($token->plainTextToken)->patchJson($this->endpoint, ['type' => 'persistent', 'uuid' => $storage->uuid, 'is_read_only' => true])->assertNotFound();
@@ -263,17 +265,19 @@ test('renders persistent and file mount permissions in generated Compose', funct
         'name' => 'host-data', 'host_path' => '/srv/releases', 'mount_path' => '/releases', 'is_read_only' => $readOnly, 'is_preview_suffix_enabled' => false,
     ]);
     $this->application->fileStorages()->create([
-        'fs_path' => '/srv/config', 'mount_path' => '/config', 'is_directory' => true, 'is_read_only' => $readOnly,
+        'fs_path' => '/srv/config', 'mount_path' => '/config', 'is_directory' => true,
+        'is_read_only' => $readOnly, 'is_preview_suffix_enabled' => $suffix,
     ]);
 
     $compose = renderApplicationMountCompose($this->application->fresh(), $preview);
 
     $option = $readOnly ? ':ro' : '';
     $name = $preview && $suffix ? 'shared-data-pr-42' : 'shared-data';
+    $sourcePath = $preview && $suffix ? '/srv/config-pr-42' : '/srv/config';
     expect($compose['services']['readonly-mount-test']['volumes'])->toBe([
         $name.':/data'.$option,
         '/srv/releases:/releases'.$option,
-        '/srv/config:/config'.$option,
+        $sourcePath.':/config'.$option,
     ]);
 })->with([true, false])->with([
     'production' => [0, true],
@@ -479,7 +483,7 @@ test('does not allow the dedicated UI action to change another application mount
     expect($storage->refresh()->is_read_only)->toBeFalse();
 });
 
-test('keeps legacy volume destination options available for database and service forms', function (string $type) {
+test('rejects legacy destination options on new database and service mounts', function (string $type) {
     $this->actingAs($this->user);
     session(['currentTeam' => $this->team]);
     $resource = $type === 'database'
@@ -497,9 +501,9 @@ test('keeps legacy volume destination options available for database and service
         ]);
 
     Livewire::test(StorageForm::class, ['resource' => $resource])
-        ->set('name', 'legacy-data')->set('mount_path', '/data:ro')->call('submitPersistentVolume')->assertHasNoErrors();
+        ->set('name', 'legacy-data')->set('mount_path', '/data:ro')->call('submitPersistentVolume')->assertDispatched('error');
 
-    expect($resource->persistentStorages()->where('mount_path', '/data:ro')->count())->toBe(1);
+    expect($resource->persistentStorages()->where('mount_path', '/data:ro')->count())->toBe(0);
 })->with(['database', 'service']);
 
 test('leaves Compose and non-application paths untouched during migration and rollback', function (string $resourceType) {
@@ -510,7 +514,7 @@ test('leaves Compose and non-application paths untouched during migration and ro
         DB::table($table)->insert([
             'uuid' => new_public_id(), 'mount_path' => '/legacy:ro', 'resource_type' => $resourceType,
             'resource_id' => $this->application->id,
-            ...($table === 'local_persistent_volumes' ? ['name' => 'legacy-volume'] : ['fs_path' => '/srv/legacy']),
+            ...($table === 'local_persistent_volumes' ? ['name' => 'legacy-volume'] : ['fs_path' => '/srv/legacy', 'fs_path_hash' => hash('sha256', '/srv/legacy')]),
         ]);
     }
 

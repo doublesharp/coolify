@@ -171,6 +171,29 @@ class FileStorage extends Component
         $this->dispatch('success', 'Mount access updated. Redeploy to apply.');
     }
 
+    /**
+     * Switches a storage that kept its saved host path to the path that its Compose variable gives. The next
+     * deployment mounts the new path; the data at the saved path stays where it is.
+     */
+    public function useVariablePath(): void
+    {
+        $this->authorize('update', $this->resource);
+
+        $variablePath = $this->fileStorage->variable_fs_path;
+        if (blank($variablePath)) {
+            $this->dispatch('error', 'This storage already uses the path of its variable.');
+
+            return;
+        }
+        $this->fileStorage->fs_path = $variablePath;
+        $this->fileStorage->variable_fs_path = null;
+        $changedFields = auditChangedFields($this->fileStorage);
+        $this->fileStorage->save();
+        $this->auditFileStorageUpdate($changedFields, 'switched_to_variable_path');
+        $this->fs_path = $variablePath;
+        $this->dispatch('success', 'The storage uses the path of its variable from the next deployment.');
+    }
+
     public function convertToDirectory()
     {
         try {
@@ -305,7 +328,7 @@ class FileStorage extends Component
             return;
         }
 
-        $original = $this->fileStorage->getOriginal();
+        $original = $this->fileStorage->getRawOriginal();
         try {
             $this->validate();
             if ($this->fileStorage->is_directory) {

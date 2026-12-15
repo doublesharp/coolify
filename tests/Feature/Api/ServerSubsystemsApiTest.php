@@ -210,6 +210,23 @@ describe('Log drains API', function () {
         expect($this->server->settings->fresh()->logdrain_axiom_domain)->toBe('eu-central-1.aws.edge.axiom.co');
     });
 
+    test('PATCH does not enable a log drain whose stored settings are not valid', function () {
+        Queue::fake();
+        $this->server->settings->updateQuietly(['logdrain_cloudwatch_stream_prefix' => 'docker/${HOME}']);
+
+        $this->withHeaders(serverSubsystemsHeaders())
+            ->patchJson("/api/v1/servers/{$this->server->uuid}/log-drains", [
+                'is_logdrain_cloudwatch_enabled' => true,
+                'logdrain_cloudwatch_region' => 'us-east-1',
+                'logdrain_cloudwatch_group' => '/coolify/prod',
+            ])
+            ->assertUnprocessable()
+            ->assertJsonValidationErrors('logdrain_cloudwatch_stream_prefix');
+
+        expect($this->server->settings->fresh()->is_logdrain_cloudwatch_enabled)->toBeFalse();
+        StartLogDrain::assertNotPushed();
+    });
+
     test('PATCH saves log drain settings without connecting to a server that is not validated', function () {
         Queue::fake();
 
@@ -243,7 +260,7 @@ describe('Log drains API', function () {
 
     test('PATCH lets a write and deploy token enable the custom log drain with its saved config', function () {
         Queue::fake();
-        $this->server->settings->update(['logdrain_custom_config' => "[OUTPUT]\n    Name stdout"]);
+        $this->server->settings->update(['logdrain_custom_config' => "[INPUT]\n    Name forward\n[OUTPUT]\n    Name stdout"]);
         $deployToken = $this->user->createToken('server-subsystems-deploy', ['write', 'deploy'])->plainTextToken;
 
         $this->withHeaders([
@@ -252,7 +269,7 @@ describe('Log drains API', function () {
         ])
             ->patchJson("/api/v1/servers/{$this->server->uuid}/log-drains", [
                 'is_logdrain_custom_enabled' => true,
-                'logdrain_custom_config' => "[OUTPUT]\n    Name stdout",
+                'logdrain_custom_config' => "[INPUT]\n    Name forward\n[OUTPUT]\n    Name stdout",
             ])
             ->assertOk();
 
@@ -268,11 +285,11 @@ describe('Log drains API', function () {
             'Accept' => 'application/json',
         ])
             ->patchJson("/api/v1/servers/{$this->server->uuid}/log-drains", [
-                'logdrain_custom_config' => "[OUTPUT]\n    Name stdout",
+                'logdrain_custom_config' => "[INPUT]\n    Name forward\n[OUTPUT]\n    Name stdout",
             ])
             ->assertOk();
 
-        expect($this->server->settings->fresh()->logdrain_custom_config)->toBe("[OUTPUT]\n    Name stdout");
+        expect($this->server->settings->fresh()->logdrain_custom_config)->toBe("[INPUT]\n    Name forward\n[OUTPUT]\n    Name stdout");
     });
 
     test('PATCH enables the Amazon CloudWatch Logs drain', function () {

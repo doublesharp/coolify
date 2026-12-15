@@ -78,6 +78,7 @@ class LocalFileVolume extends BaseModel
     protected int $previewPullRequestId = 0;
 
     protected $casts = [
+        'is_based_on_git' => 'boolean',
         // 'fs_path' => 'encrypted',
         // 'mount_path' => 'encrypted',
         'content' => 'encrypted',
@@ -87,8 +88,13 @@ class LocalFileVolume extends BaseModel
         'is_read_only' => 'boolean',
     ];
 
+    /**
+     * The owner relations stay out of serialized storages: the owner carries its server with the proxy configuration.
+     */
     protected $hidden = [
         'content',
+        'resource',
+        'service',
     ];
 
     use HasFactory;
@@ -104,9 +110,21 @@ class LocalFileVolume extends BaseModel
         'is_based_on_git',
         'is_preview_suffix_enabled',
         'is_read_only',
+        'variable_fs_path',
     ];
 
     public $appends = ['is_binary', 'is_too_large'];
+
+    /**
+     * The unique index covers the hash of the host path, because the path can be longer than an index entry.
+     * A mutator sets it also when events are off, for example in the server transfer import.
+     */
+    protected function fsPath(): Attribute
+    {
+        return Attribute::make(
+            set: fn ($value): array => ['fs_path' => $value, 'fs_path_hash' => hash('sha256', (string) $value)],
+        );
+    }
 
     protected static function booted()
     {
@@ -190,6 +208,8 @@ class LocalFileVolume extends BaseModel
                 $this->assertRemotePathIsConfined($resourceDirectory, $hostPath, $server);
             }
             $path = str($hostPath);
+        } else {
+            $this->assertRemotePathStaysInResourceDirectory($path->value(), $server);
         }
 
         // Validate and escape path to prevent command injection
@@ -275,6 +295,8 @@ class LocalFileVolume extends BaseModel
         if (! $this->isAdminControlledComposeMount()) {
             $path = str(confinePathToBase($workdir, $path->value(), 'storage path'));
             $this->assertRemotePathIsConfined($workdir, $path->value(), $server);
+        } else {
+            $this->assertRemotePathStaysInResourceDirectory($path->value(), $server);
         }
 
         // Validate and escape path to prevent command injection
@@ -329,6 +351,8 @@ class LocalFileVolume extends BaseModel
                 $this->assertRemotePathIsConfined($resourceDirectory, $hostPath, $server);
             }
             $path = str($hostPath);
+        } else {
+            $this->assertRemotePathStaysInResourceDirectory($path->value(), $server);
         }
         $isOutsideResourceDirectory = $this->isOutsideResourceDirectory();
 
@@ -395,7 +419,8 @@ class LocalFileVolume extends BaseModel
             } else {
                 $commands->push("touch {$escapedPath}");
             }
-            $commands->push("chmod +x {$escapedPath}");
+            // a+rx instead of +x: +x follows the server umask, so a strict umask leaves the file unreadable for a non-root container user.
+            $commands->push("chmod a+rx {$escapedPath}");
             if ($chown) {
                 $commands->push('chown -- '.escapeshellarg($chown)." {$escapedPath}");
             }
@@ -587,6 +612,11 @@ class LocalFileVolume extends BaseModel
         return str(addPreviewDeploymentSuffix($path, $this->previewPullRequestId));
     }
 
+    public function isForPullRequest(): bool
+    {
+        return $this->previewPullRequestId !== 0;
+    }
+
     /**
      * A copy that uses the path of the preview of a pull request, as the Compose parser mounts it
      * (`<path>-pr-<id>` unless the PR suffix is off for this storage). The row keeps the path of
@@ -601,7 +631,8 @@ class LocalFileVolume extends BaseModel
     }
 
     /**
-     * Coolify writes this file from its content when the file is missing on the server. Files from
+     * Coolify writes this file from its content when the file is missing on the server. A file without
+     * content becomes an empty file, so Docker does not create a directory at its path. Files from
      * the Git repository, host files and placeholders for binary or large files are not written.
      */
     public function hasContentToWrite(): bool
@@ -610,8 +641,7 @@ class LocalFileVolume extends BaseModel
             && ! $this->is_host_file
             && ! $this->is_based_on_git
             && ! $this->is_binary
-            && ! $this->is_too_large
-            && (string) $this->content !== '';
+            && ! $this->is_too_large;
     }
 
     /**
@@ -623,6 +653,22 @@ class LocalFileVolume extends BaseModel
 
         if (trim((string) $result) !== 'OK') {
             throw new \RuntimeException('Invalid storage path: resolved path must stay inside the resource configuration directory.');
+        }
+    }
+
+    /**
+     * An administrator can point a Compose bind mount outside the resource directory, and Coolify uses
+     * that path as written. A path inside the resource directory must also resolve inside it on the
+     * server: a container that mounts a parent directory can replace a part of the path with a link.
+     *
+     * @throws \RuntimeException If a symbolic link takes the path out of the resource directory
+     */
+    public function assertRemotePathStaysInResourceDirectory(string $path, Server $server): void
+    {
+        $resourceDirectories = array_map(normalizeUnixPath(...), $this->contentBaseDirectories());
+        $resourceDirectory = self::resourceDirectoryContaining(normalizeUnixPath($path), $resourceDirectories);
+        if ($resourceDirectory !== null) {
+            self::assertRemotePathIsConfined($resourceDirectory, $path, $server);
         }
     }
 
@@ -793,77 +839,113 @@ class LocalFileVolume extends BaseModel
         return $this->isReadOnlyVolume();
     }
 
-    // Check if this volume is read-only by parsing the docker-compose content
     public function isReadOnlyVolume(): bool
     {
+        $volume = $this->composeVolume();
+        if (is_array($volume)) {
+            return (bool) data_get($volume, 'read_only', false);
+        }
+        if ($volume === null) {
+            return false;
+        }
+        $options = array_map('trim', explode(',', parseDockerVolumeString($volume)['mode']?->value() ?? ''));
+
+        return in_array('ro', $options, true);
+    }
+
+    /**
+     * Whether a volume of the Compose file of the resource still mounts this host path.
+     */
+    public function isUsedInCompose(Application|Service $composeResource): bool
+    {
+        return $this->composeVolume($composeResource) !== null;
+    }
+
+    /**
+     * The volume of the Compose file that mounts this host path at this mount path. Without a resource,
+     * it reads the saved Compose file.
+     *
+     * @return string|array<string, mixed>|null
+     */
+    private function composeVolume(Application|Service|null $composeResource = null): string|array|null
+    {
         try {
-            // Only check for services
-            $service = $this->service;
-            if (! $service || ! method_exists($service, 'service')) {
-                return false;
+            $resource = $this->service;
+            if (! $resource) {
+                return null;
             }
 
-            $actualService = $service->service;
-            if (! $actualService || ! $actualService->docker_compose_raw) {
-                return false;
+            if ($this->isServiceResource()) {
+                $composeResource ??= $resource->service;
+                if (! $composeResource) {
+                    return null;
+                }
+
+                $baseDirectory = (int) $composeResource->compose_parsing_version >= 4
+                    ? 'services'
+                    : 'applications';
+                $mainDirectory = str(base_configuration_dir()."/{$baseDirectory}/{$composeResource->uuid}");
+                $services = [data_get(parseDockerComposeYaml($composeResource->docker_compose_raw), "services.{$resource->name}")];
+            } else {
+                $composeResource ??= $resource;
+                $mainDirectory = str(base_configuration_dir()."/applications/{$composeResource->uuid}");
+                $services = data_get(parseDockerComposeYaml($composeResource->docker_compose_raw), 'services', []);
             }
 
-            // Parse the docker-compose content
-            $compose = parseDockerComposeYaml($actualService->docker_compose_raw);
-            if (! isset($compose['services'])) {
-                return false;
-            }
-
-            // Find the service that this volume belongs to
-            $serviceName = $service->name;
-            if (! isset($compose['services'][$serviceName]['volumes'])) {
-                return false;
-            }
-
-            $volumes = $compose['services'][$serviceName]['volumes'];
-
-            // Check each volume to find a match
-            // Note: We match on mount_path (container path) only, since fs_path gets transformed
-            // from relative (./file) to absolute (/data/coolify/services/uuid/file) during parsing
-            foreach ($volumes as $volume) {
-                // Volume can be string like "host:container:ro" or "host:container"
-                if (is_string($volume)) {
-                    $parts = explode(':', $volume);
-
-                    // Check if this volume matches our mount_path
-                    if (count($parts) >= 2) {
-                        $containerPath = $parts[1];
-                        $options = $parts[2] ?? null;
-
-                        // Match based on mount_path
-                        // Remove leading slash from mount_path if present for comparison
-                        $mountPath = str($this->mount_path)->ltrim('/')->toString();
-                        $containerPathClean = str($containerPath)->ltrim('/')->toString();
-
-                        if ($mountPath === $containerPathClean || $this->mount_path === $containerPath) {
-                            return $options === 'ro';
+            // A preview of an application resolves the variables with its preview values, and the storage is used by both.
+            $previewModes = $composeResource instanceof Application ? [false, true] : [false];
+            $variables = [];
+            foreach ($services as $service) {
+                foreach (data_get($service, 'volumes', []) as $volume) {
+                    if (is_string($volume)) {
+                        $parsedVolume = parseDockerVolumeString($volume);
+                        $target = $parsedVolume['target']?->value();
+                        // Like the parser: the value of the variable, or the saved default path (keepSavedComposeBindSource()).
+                        $sources = [$parsedVolume['source']?->value()];
+                        if (str_contains($volume, '${')) {
+                            foreach ($previewModes as $isPreview) {
+                                $variables[(int) $isPreview] ??= composeVolumeSourceVariables($composeResource, $isPreview);
+                                $sources[] = parseDockerVolumeString($volume, $variables[(int) $isPreview])['source']?->value();
+                            }
                         }
+                    } elseif (is_array($volume)) {
+                        $source = data_get($volume, 'source');
+                        $target = data_get($volume, 'target');
+                        $sources = is_string($source) && data_get($volume, 'type') === 'bind'
+                            ? array_map(fn (bool $isPreview): string => resolveComposeLongBindSource($source, $composeResource, $isPreview), $previewModes)
+                            : [$source];
+                    } else {
+                        continue;
                     }
-                } elseif (is_array($volume)) {
-                    // Long-form syntax: { type: bind, source: ..., target: ..., read_only: true }
-                    $containerPath = data_get($volume, 'target');
-                    $readOnly = data_get($volume, 'read_only', false);
+                    if (! is_string($target)) {
+                        continue;
+                    }
 
-                    // Match based on mount_path
-                    // Remove leading slash from mount_path if present for comparison
-                    $mountPath = str($this->mount_path)->ltrim('/')->toString();
-                    $containerPathClean = str($containerPath)->ltrim('/')->toString();
-
-                    if ($mountPath === $containerPathClean || $this->mount_path === $containerPath) {
-                        return $readOnly === true;
+                    foreach (array_unique(array_filter($sources, is_string(...))) as $source) {
+                        if ($this->matchesComposeVolume($source, $target, $mainDirectory)) {
+                            return $volume;
+                        }
                     }
                 }
             }
 
-            return false;
-        } catch (\Throwable $e) {
+            return null;
+        } catch (\Throwable) {
+            return null;
+        }
+    }
 
+    private function matchesComposeVolume(string $source, string $target, Stringable $mainDirectory): bool
+    {
+        if (str($target)->ltrim('/')->value() !== str($this->mount_path)->ltrim('/')->value()) {
             return false;
         }
+
+        // A legacy row keeps `..` in its stored path, so compare with the stored spelling too.
+        $fsPath = (string) $this->fs_path;
+        $resolvedSource = resolveComposeBindSource(str($source), $mainDirectory, $fsPath)->value();
+
+        return $resolvedSource === $fsPath
+            || $resolvedSource === replaceLocalSource(str($fsPath), $mainDirectory)->value();
     }
 }

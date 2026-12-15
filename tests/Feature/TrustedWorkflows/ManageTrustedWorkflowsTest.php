@@ -255,7 +255,7 @@ test('removing a member from the team deletes their trusted workflows', function
     $member = manageTwMember($this->team, [['scope' => 'project', 'uuid' => $this->shop->uuid, 'levels' => ['read']]]);
     manageTwRule($this->team, $member);
 
-    RevokeUserTeamTokens::forUserTeam($member, $this->team->id);
+    RevokeUserTeamTokens::forUserTeam($member, $this->team->id, 'removed_from_team');
 
     expect(TrustedWorkflow::query()->count())->toBe(0);
 });

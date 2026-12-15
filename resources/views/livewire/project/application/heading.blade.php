@@ -1,5 +1,8 @@
 <nav wire:poll.10000ms="checkStatus" class="w-full max-w-none" x-data
     x-init="@js($loadComposeOnOpen) && $wire.loadComposeFile(true)">
+    @teleport('#resource-star-slot-mobile')
+        <livewire:star-toggle :resource="$application" :wire:key="'star-mobile-'.$application->getMorphClass().'-'.$application->uuid" />
+    @endteleport
     <div>
         @if ($application->build_pack === 'nixpacks')
             <x-callout type="warning" title="Nixpacks is deprecated" class="mb-4">
@@ -27,6 +30,11 @@
                     </div>
                     <div class="flex w-full flex-wrap gap-1">
                         <x-application.restart-limit-warning :application="$application" />
+                        @if ($this->imageScanGate)
+                            <x-image-scan.gate-status :result="$this->imageScanGate['result']" :action="$this->imageScanGate['action']"
+                                :vulnerabilities-url="$this->imageScanGate['vulnerabilities_url']"
+                                :deployment-url="$this->imageScanGate['deployment_url']" />
+                        @endif
                     </div>
                 </div>
             </div>
@@ -53,7 +61,7 @@
                                     <x-reicon name="play-circle" class="size-3.5" />
                                     {{ $application->stoppedAfterRestartLimit() ? 'Retry deployment' : 'Deploy' }}
                                 </x-slot:main>
-                                @if (!$application->destination->server->isSwarm())
+                                @if (!$application->destination?->server?->isSwarm())
                                     <button type="button" class="listbox-option justify-start! gap-2.5!" wire:click="deploy(true)"
                                         @click="open = false" role="menuitem">
                                         <x-reicon name="refresh" class="size-3.5 opacity-70" />
@@ -68,7 +76,7 @@
                                     </button>
                                 @endif
                             @else
-                                @if ($application->destination->server->isSwarm())
+                                @if ($application->destination?->server?->isSwarm())
                                     @if ($application->build_pack !== 'dockercompose')
                                         <x-slot:main wire:click="deploy">
                                             <x-reicon name="refresh" class="size-3.5" />
@@ -93,14 +101,14 @@
                                     </button>
                                     @if ($application->build_pack !== 'dockercompose')
                                         <button type="button" class="listbox-option justify-start! gap-2.5!"
-                                            @click="open = false; document.getElementById('application-mobile-restart-trigger')?.click()"
+                                            @click="open = false; $wire.loadRestartPlan().then(() => document.getElementById('application-mobile-restart-trigger')?.click())"
                                             role="menuitem">
                                             <x-reicon name="restart" class="size-3.5 opacity-70" />
                                             Restart
                                         </button>
                                     @endif
                                 @endif
-                                @unless ($application->destination->server->isSwarm() && $application->build_pack === 'dockercompose')
+                                @unless ($application->destination?->server?->isSwarm() && $application->build_pack === 'dockercompose')
                                     <button type="button" class="listbox-option justify-start! gap-2.5!"
                                         @click="open = false; document.getElementById('application-mobile-stop-trigger')?.click()"
                                         role="menuitem">
@@ -126,10 +134,28 @@
                             <button id="application-mobile-stop-trigger" type="button">Stop</button>
                         </x-slot:trigger>
                     </x-modal-confirmation>
+                    @php
+                        $restartPlan ??= ['builds' => false, 'reasons' => []];
+                        $restartReasons = collect($restartPlan['reasons']);
+                        $restartReasonText = $restartReasons->take(3)->implode(', ')
+                            . ($restartReasons->count() > 3 ? ' and ' . ($restartReasons->count() - 3) . ' more' : '');
+                    @endphp
                     <x-modal-confirmation title="Confirm Application Restart?" buttonTitle="Restart"
-                        submitAction="restart" :actions="[
-                            'This application will be restarted without rebuilding.',
-                        ]" :confirmWithText="false" :confirmWithPassword="false"
+                        submitAction="restart" :ignoreWire="false"
+                        :warningMessage="$restartPlan['builds']
+                            ? 'This restart builds a new image, because a build setting changed: ' . e($restartReasonText) . '.'
+                            : 'This restart does not build. It recreates the container from the current image.'"
+                        :actions="$restartPlan['builds']
+                            ? [
+                                'Build a new image. A restart cannot reuse the current image, because the build output can change.',
+                                'Recreate the container with the new image and the current runtime settings.',
+                            ]
+                            : [
+                                'Recreate the container from the current image.',
+                                'Apply the current runtime environment variables, ports, mounts, and labels.',
+                                'Build only if the image is no longer on the server.',
+                            ]"
+                        :confirmWithText="false" :confirmWithPassword="false"
                         step2ButtonText="Confirm">
                         <x-slot:trigger>
                             <button id="application-mobile-restart-trigger" type="button">Restart</button>
@@ -138,6 +164,17 @@
                 </div>
             </div>
         </div>
+
+        @if ($this->imageScanGate)
+            {{-- From xl the topbar shows the warning. Below xl the in-flow heading above repeats it. --}}
+            @teleport('#configuration-warning-hud-slot')
+                <div class="hidden items-center xl:flex">
+                    <x-image-scan.gate-status :result="$this->imageScanGate['result']" :action="$this->imageScanGate['action']"
+                        :vulnerabilities-url="$this->imageScanGate['vulnerabilities_url']"
+                        :deployment-url="$this->imageScanGate['deployment_url']" />
+                </div>
+            @endteleport
+        @endif
 
         {{-- Desktop actions live in the fixed top bar so they cannot overlap page content. --}}
         @teleport('#resource-action-hud-slot')
@@ -170,7 +207,7 @@
                                         <x-reicon name="play-circle" class="size-3.5" />
                                         {{ $application->stoppedAfterRestartLimit() ? 'Retry deployment' : 'Deploy' }}
                                     </x-slot:main>
-                                    @if (!$application->destination->server->isSwarm())
+                                    @if (!$application->destination?->server?->isSwarm())
                                         <button type="button" class="listbox-option justify-start! gap-2.5!" wire:click="deploy(true)"
                                             @click="open = false" role="menuitem">
                                             <x-reicon name="refresh" class="size-3.5 opacity-70" />
@@ -185,7 +222,7 @@
                                         </button>
                                     @endif
                                 @else
-                                    @if ($application->destination->server->isSwarm())
+                                    @if ($application->destination?->server?->isSwarm())
                                         @if ($application->build_pack !== 'dockercompose')
                                             <x-slot:main wire:click="deploy">
                                                 <x-reicon name="refresh" class="size-3.5" />
@@ -210,14 +247,14 @@
                                         </button>
                                         @if ($application->build_pack !== 'dockercompose')
                                             <button type="button" class="listbox-option justify-start! gap-2.5!"
-                                                @click="open = false; document.getElementById('application-mobile-restart-trigger')?.click()"
+                                                @click="open = false; $wire.loadRestartPlan().then(() => document.getElementById('application-mobile-restart-trigger')?.click())"
                                                 role="menuitem">
                                                 <x-reicon name="restart" class="size-3.5 opacity-70" />
                                                 Restart
                                             </button>
                                         @endif
                                     @endif
-                                    @unless ($application->destination->server->isSwarm() && $application->build_pack === 'dockercompose')
+                                    @unless ($application->destination?->server?->isSwarm() && $application->build_pack === 'dockercompose')
                                         <button type="button" class="listbox-option justify-start! gap-2.5!"
                                             @click="open = false; document.getElementById('application-mobile-stop-trigger')?.click()"
                                             role="menuitem">

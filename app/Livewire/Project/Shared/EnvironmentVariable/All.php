@@ -4,6 +4,7 @@ namespace App\Livewire\Project\Shared\EnvironmentVariable;
 
 use App\Models\Application;
 use App\Models\EnvironmentVariable;
+use App\Models\Service;
 use App\Support\ValidationPatterns;
 use App\Traits\AuditsApplicationSettings;
 use App\Traits\EnvironmentVariableProtection;
@@ -267,7 +268,7 @@ class All extends Component
         if ($this->is_env_sorting_enabled) {
             $query->orderBy('key');
         } else {
-            $query->orderBy('order');
+            $query->orderBy('order')->orderBy('id');
         }
 
         if (! $withValue) {
@@ -521,9 +522,24 @@ class All extends Component
         $this->clearEnvironmentVariableCaches();
     }
 
+    /**
+     * The raw compose, or else the generated compose with its locked values redacted, because it holds resolved values.
+     */
+    private function composeSource(): ?string
+    {
+        if (filled($this->resource->docker_compose_raw)) {
+            return $this->resource->docker_compose_raw;
+        }
+        if (! $this->resource instanceof Application && ! $this->resource instanceof Service) {
+            return null;
+        }
+
+        return redactLockedValuesInGeneratedCompose($this->resource->docker_compose, $this->resource);
+    }
+
     public function getServiceFilterOptionsProperty(): array
     {
-        $compose = $this->resource->docker_compose_raw ?? $this->resource->docker_compose;
+        $compose = $this->composeSource();
         if (blank($compose)) {
             return [];
         }
@@ -808,7 +824,7 @@ class All extends Component
             return collect([]);
         }
 
-        $dockerComposeRaw = $this->resource->docker_compose_raw ?? $this->resource->docker_compose;
+        $dockerComposeRaw = $this->composeSource();
 
         if (blank($dockerComposeRaw)) {
             return collect([]);
@@ -864,7 +880,7 @@ class All extends Component
             return [];
         }
 
-        $dockerComposeRaw = $this->resource->docker_compose_raw ?? $this->resource->docker_compose;
+        $dockerComposeRaw = $this->composeSource();
 
         if (blank($dockerComposeRaw)) {
             return [];
@@ -900,7 +916,7 @@ class All extends Component
     private function composeInfoFor(string $key): ?array
     {
         $composeInfo = dockerComposeEnvironmentVariableInfo(
-            $this->resource->docker_compose_raw ?? $this->resource->docker_compose,
+            $this->composeSource(),
             $key
         );
 
@@ -925,7 +941,7 @@ class All extends Component
             return $this->composeEnvironmentAssignments;
         }
 
-        $dockerCompose = $this->resource->docker_compose_raw ?? $this->resource->docker_compose;
+        $dockerCompose = $this->composeSource();
 
         return $this->composeEnvironmentAssignments = blank($dockerCompose)
             ? collect()
@@ -1138,7 +1154,9 @@ class All extends Component
     private function handleSingleSubmit($data)
     {
         $data['key'] = ValidationPatterns::validatedEnvironmentVariableKey($data['key']);
-        $found = $this->resource->environment_variables()->where('key', $data['key'])->first();
+        $found = EnvironmentVariable::query()
+            ->forResourceKey($this->resource->getMorphClass(), $this->resource->id, (bool) ($data['is_preview'] ?? false), $data['key'])
+            ->exists();
         if ($found) {
             $this->dispatch('error', 'Environment variable already exists.');
 
@@ -1203,8 +1221,9 @@ class All extends Component
             }
         }
 
-        // If we get here, no variables are used in Docker Compose, so we can delete them
-        $this->resource->$method()->whereKey($variablesToDelete->modelKeys())->delete();
+        // If we get here, no variables are used in Docker Compose, so we can delete them.
+        // Delete each model, so the audit log records each deletion.
+        $variablesToDelete->each->delete();
 
         return $variablesToDelete->count();
     }
@@ -1240,9 +1259,11 @@ class All extends Component
             $comment = is_array($data) ? ($data['comment'] ?? null) : null;
 
             $method = $isPreview ? 'environment_variables_preview' : 'environment_variables';
-            $found = $this->resource->$method()->where('key', $key)->first();
+            // A key can have copies from earlier duplicate saves. Each copy gets the saved value,
+            // so that a deployment uses this value whichever copy it reads last.
+            $copies = $this->resource->$method()->where('key', $key)->get();
 
-            if ($found) {
+            foreach ($copies as $found) {
                 if (! $found->is_shown_once && ! $found->is_multiline && formatEnvValueForDevView($found->value) !== null) {
                     $changed = false;
 
@@ -1267,7 +1288,9 @@ class All extends Component
                         $count++;
                     }
                 }
-            } else {
+            }
+
+            if ($copies->isEmpty()) {
                 $environment = new EnvironmentVariable;
                 $environment->key = $key;
                 $environment->value = $value;

@@ -21,6 +21,11 @@ use App\Models\GithubApp;
 use App\Models\GithubRunnerConfig;
 use App\Models\GithubRunnerExecution;
 use App\Models\GitlabApp;
+use App\Models\ImageSbom;
+use App\Models\ImageScan;
+use App\Models\ImageScanIgnore;
+use App\Models\ImageScanNotificationState;
+use App\Models\ImageScanPolicy;
 use App\Models\InstanceSettings;
 use App\Models\IntegrationToken;
 use App\Models\LocalFileVolume;
@@ -48,6 +53,7 @@ use App\Models\ScheduledVolumeBackup;
 use App\Models\ScheduledVolumeBackupExecution;
 use App\Models\SecretManagerLink;
 use App\Models\Server;
+use App\Models\ServerHostScan;
 use App\Models\ServerSetting;
 use App\Models\Service;
 use App\Models\ServiceApplication;
@@ -65,6 +71,7 @@ use App\Models\StandaloneMysql;
 use App\Models\StandalonePostgresql;
 use App\Models\StandaloneRedis;
 use App\Models\StandaloneSqlite;
+use App\Models\Star;
 use App\Models\Subscription;
 use App\Models\SwarmDocker;
 use App\Models\Tag;
@@ -110,6 +117,8 @@ final class ServerTransferCoverage
             'projects.*.environments.*.services.*.secret_manager_link',
         ],
         SslCertificate::class => ['ssl_certificates.*'],
+        ImageScanPolicy::class => ['image_scan_policies.*'],
+        ImageScanIgnore::class => ['image_scan_ignores.*'],
         GithubApp::class => ['github_apps.*'],
         GithubRunnerConfig::class => ['github_runner_config'],
         GitlabApp::class => ['gitlab_apps.*'],
@@ -172,6 +181,8 @@ final class ServerTransferCoverage
 
     private const RUNTIME = 'Runtime state: the target sets it again when it manages the server.';
 
+    private const FROM_COMPOSE = 'The target sets it again when it parses the Docker Compose file of the service.';
+
     /**
      * Columns of transferred models that are not in the bundle under their own name, with the reason.
      * Columns in ALWAYS_NOT_EXPORTED are left out of every model.
@@ -203,6 +214,8 @@ final class ServerTransferCoverage
             'sentinel_custom_url' => 'The target sets its own URL when it claims the server.',
             'cloudflare_tunnel_integration_token_id' => 'Exported as cloudflare_tunnel_integration_token_uuid. '.self::LINKED,
             'patch_check_result' => self::RUNTIME, 'patch_check_error' => self::RUNTIME, 'patch_checked_at' => self::RUNTIME,
+            'image_candidate_scans_today' => self::RUNTIME, 'image_candidate_scans_date' => self::RUNTIME,
+            'ssh_host_key_pending' => 'A host key that did not match; the target reads the key again over its own connection.',
         ],
         PrivateKey::class => ['team_id' => self::TEAM],
         StandaloneDocker::class => ['server_id' => self::LINKED],
@@ -217,6 +230,18 @@ final class ServerTransferCoverage
         ],
         SecretManagerLink::class => ['resourceable_type' => self::LINKED, 'resourceable_id' => self::LINKED, 'integration_token_id' => self::LINKED],
         SslCertificate::class => ['server_id' => self::LINKED, 'resource_type' => self::LINKED, 'resource_id' => self::LINKED],
+        ImageScanPolicy::class => [
+            'uuid' => 'The target makes its own ID.',
+            'scope_type' => 'Exported as scope_kind and scope_uuid. '.self::LINKED,
+            'scope_id' => 'Exported as scope_kind and scope_uuid. '.self::LINKED,
+        ],
+        ImageScanIgnore::class => [
+            'uuid' => 'The target makes its own ID.',
+            'team_id' => self::TEAM,
+            'resource_type' => 'Exported as resource_kind and resource_uuid. '.self::LINKED,
+            'resource_id' => 'Exported as resource_kind and resource_uuid. '.self::LINKED,
+            'created_by' => 'A user of the source instance; the target leaves it empty.',
+        ],
         GithubApp::class => ['team_id' => self::TEAM, 'private_key_id' => self::LINKED],
         GithubRunnerConfig::class => [
             'server_id' => self::LINKED,
@@ -224,7 +249,7 @@ final class ServerTransferCoverage
         ],
         GitlabApp::class => ['team_id' => self::TEAM, 'private_key_id' => self::LINKED],
         GiteaApp::class => ['team_id' => self::TEAM, 'private_key_id' => self::LINKED],
-        S3Storage::class => ['team_id' => self::TEAM, 'unusable_email_sent' => self::RUNTIME],
+        S3Storage::class => ['team_id' => self::TEAM, 'private_key_id' => self::LINKED, 'unusable_email_sent' => self::RUNTIME],
         Project::class => [
             'team_id' => self::TEAM,
             'icon_path' => 'The icon file is exported as `icon` (base64 content). The target stores it in its own icon storage and sets the path.',
@@ -261,8 +286,11 @@ final class ServerTransferCoverage
             'resource_type' => self::LINKED, 'resource_id' => self::LINKED, 'standalone_sqlite_id' => self::LINKED,
             'container_id' => 'Not used: only listed in $fillable.',
         ],
-        LocalFileVolume::class => ['resource_type' => self::LINKED, 'resource_id' => self::LINKED],
-        ScheduledTask::class => ['team_id' => self::TEAM, 'application_id' => self::LINKED, 'service_id' => self::LINKED],
+        LocalFileVolume::class => ['resource_type' => self::LINKED, 'resource_id' => self::LINKED, 'variable_fs_path' => self::RUNTIME, 'fs_path_hash' => 'The target computes it from fs_path.'],
+        ScheduledTask::class => [
+            'team_id' => self::TEAM, 'application_id' => self::LINKED, 'service_id' => self::LINKED,
+            'consecutive_failures' => self::RUNTIME, 'failing_since' => self::RUNTIME,
+        ],
         Tag::class => ['team_id' => self::TEAM],
         ScheduledDatabaseBackup::class => [
             'team_id' => self::TEAM, 'database_type' => self::LINKED, 'database_id' => self::LINKED, 's3_storage_id' => self::LINKED,
@@ -274,8 +302,8 @@ final class ServerTransferCoverage
         Service::class => [
             'environment_id' => self::LINKED, 'server_id' => self::LINKED, 'destination_type' => self::LINKED, 'destination_id' => self::LINKED,
         ],
-        ServiceApplication::class => ['service_id' => self::LINKED],
-        ServiceDatabase::class => ['service_id' => self::LINKED],
+        ServiceApplication::class => ['service_id' => self::LINKED, 'is_removed_from_compose' => self::FROM_COMPOSE],
+        ServiceDatabase::class => ['service_id' => self::LINKED, 'is_removed_from_compose' => self::FROM_COMPOSE],
         StandalonePostgresql::class => [
             'destination_type' => self::LINKED, 'destination_id' => self::LINKED, 'environment_id' => self::LINKED,
             'config_hash' => 'Calculated again when the target starts the database.',
@@ -338,6 +366,7 @@ final class ServerTransferCoverage
         PersonalAccessToken::class => 'API tokens of the source instance.',
         TrustedWorkflow::class => 'API access rules of the source instance.',
         UserChangelogRead::class => 'User data of the source instance.',
+        Star::class => 'User data of the source instance: users are not moved with a server.',
         AuditEvent::class => 'Audit log of the source instance.',
         NotificationThrottle::class => 'Runtime state of the source instance.',
         ScheduledJobState::class => 'Scheduler state of the source instance.',
@@ -351,6 +380,10 @@ final class ServerTransferCoverage
         CloudInitScript::class => 'Team server-creation templates, not server data.',
         ProjectSetting::class => 'Created with the project on the target; it has no settings of its own yet.',
         ApplicationDeploymentQueue::class => 'Deployment history.',
+        ImageScan::class => 'Rebuilt by the next rescan.',
+        ImageSbom::class => 'Rebuilt by the next rescan.',
+        ServerHostScan::class => 'Rebuilt by the next host scan on the target.',
+        ImageScanNotificationState::class => 'Notification state restarts as a baseline after a transfer.',
         ScheduledTaskExecution::class => 'Execution history.',
         ScheduledDatabaseBackupExecution::class => 'Execution history.',
         ScheduledVolumeBackupExecution::class => 'Execution history.',

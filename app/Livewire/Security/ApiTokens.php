@@ -4,8 +4,11 @@ namespace App\Livewire\Security;
 
 use App\Livewire\Concerns\ChoosesTokenAccess;
 use App\Livewire\Forms\ApiTokenForm;
+use App\Services\Access\Grant;
 use Illuminate\Foundation\Auth\Access\AuthorizesRequests;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
 use Illuminate\Validation\Rule;
 use Laravel\Sanctum\PersonalAccessToken;
 use Livewire\Component;
@@ -24,6 +27,14 @@ class ApiTokens extends Component
 
     public $tokens = [];
 
+    /**
+     * Search text of each listed token. Alpine filters and pages the list with it through $wire, so it must change with $tokens.
+     *
+     * @var list<array{id: string, search: string}>
+     */
+    #[Locked]
+    public array $tokenSearchIndex = [];
+
     public array $expirationOptions = [
         7 => '7 days',
         30 => '30 days',
@@ -35,8 +46,16 @@ class ApiTokens extends Component
     public function render()
     {
         return view('livewire.security.api-tokens', [
-            'scopeLabels' => collect($this->scopeOptions)->reject(fn (array $option) => $option['header'] ?? false)->pluck('label', 'value'),
+            'scopeLabels' => $this->scopeLabels(),
         ]);
+    }
+
+    /**
+     * @return Collection<string, string>
+     */
+    private function scopeLabels(): Collection
+    {
+        return collect($this->scopeOptions)->reject(fn (array $option) => $option['header'] ?? false)->pluck('label', 'value');
     }
 
     public function mount()
@@ -54,6 +73,16 @@ class ApiTokens extends Component
             ->whereNull('trusted_workflow_id')
             ->latest()
             ->get();
+
+        $scopeLabels = $this->scopeLabels();
+        $this->tokenSearchIndex = $this->tokens->map(fn (PersonalAccessToken $token) => [
+            'id' => (string) $token->id,
+            'search' => Str::lower(collect([$token->name, ...($token->abilities ?? [])])
+                ->merge($token->scopes === null
+                    ? ['All resources in the team']
+                    : collect(Grant::listFrom($token->scopes))->map(fn (Grant $scope) => $scopeLabels[$scope->scope->value.':'.$scope->uuid] ?? null)->filter())
+                ->join(' ')),
+        ])->values()->all();
     }
 
     public function addNewToken()

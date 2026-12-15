@@ -38,6 +38,13 @@ it('sleeps and wakes real containers through Traefik while preserving requests a
     };
     $proxyPort = $freePort();
     $managementPort = $freePort();
+    $management = 'http://127.0.0.1:'.$managementPort;
+    $site = 'http://127.0.0.1:'.$proxyPort;
+    Http::allowStrayRequests([
+        $management.'/api/health',
+        $management.'/_lifecycle-hook',
+        $site.'/echo',
+    ]);
     $proxyName = $prefix.'-proxy';
     $backendName = $prefix.'-app';
     $dependencyName = $prefix.'-database';
@@ -113,7 +120,6 @@ it('sleeps and wakes real containers through Traefik while preserving requests a
             'RESOURCE_SLEEP_TEST_PROXY' => $proxyName, 'TMPDIR' => $directory,
         ], timeout: null);
         $worker->start();
-        $management = 'http://127.0.0.1:'.$managementPort;
         $retryUntil(fn () => Http::get($management.'/api/health')->successful());
         $retryUntil(fn () => $run(['docker', 'inspect', '--format', '{{.State.Health.Status}}', $backendId]) === 'healthy');
         $lifecycle = app(ResourceSleep::class);
@@ -128,7 +134,6 @@ it('sleeps and wakes real containers through Traefik while preserving requests a
         $policy = $lifecycle->configure($application, ['enabled' => true, 'request_activity' => true, 'idle_timeout_seconds' => 2, 'minimum_uptime_seconds' => 0, 'dependencies' => [$dependency->uuid], 'webhooks' => ['before_sleep' => $management.'/_lifecycle-hook', 'after_wake' => $management.'/_lifecycle-hook']]);
         // The API must work inside Traefik while remaining unreachable to app containers.
         $run(['docker', 'exec', $backendName, 'node', '-e', 'const http=require("http");const r=http.get("http://'.$proxyName.':18081/api/rawdata",()=>process.exit(1));r.setTimeout(3000,()=>process.exit(1));r.on("error",e=>process.exit(e.code==="ECONNREFUSED"?0:1));']);
-        $site = 'http://127.0.0.1:'.$proxyPort;
         Http::withHeaders(['Host' => 'sleep.example.test'])->get($site.'/echo')->throwUnlessStatus(401);
         $policy->update(['last_activity_at' => now()->subMinute(), 'woke_at' => now()->subMinute()]);
         $lifecycle->reconcile($policy);

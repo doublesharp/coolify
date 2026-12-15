@@ -13,6 +13,7 @@ use App\Models\ServiceDatabase;
 use App\Support\ValidationPatterns;
 use Illuminate\Foundation\Auth\Access\AuthorizesRequests;
 use Illuminate\Support\Facades\Validator;
+use Livewire\Attributes\Computed;
 use Livewire\Component;
 
 class All extends Component
@@ -25,7 +26,7 @@ class All extends Component
     /**
      * Editable form state keyed by storage id.
      *
-     * @var array<int|string, array{name: string, mountPath: string, isPreviewSuffixEnabled: bool, isReadOnlyMount: bool, isReadOnly: bool, isShared: bool, canDeleteStale: bool, replacedExternalVolume: ?string, ignoresDriverOptions: bool, canDeleteToApplyDriverOptions: bool}>
+     * @var array<int|string, array{name: string, mountPath: string, isPreviewSuffixEnabled: bool, isReadOnlyMount: bool, isReadOnly: bool, isShared: bool, canDeleteStale: bool, replacedExternalVolume: ?string, replacedHostPath: ?string, ignoresDriverOptions: bool, canDeleteToApplyDriverOptions: bool, usedByContainers: list<string>}>
      */
     public array $forms = [];
 
@@ -47,6 +48,13 @@ class All extends Component
     public bool $canUpdate = false;
 
     public bool $deleteDockerVolume = false;
+
+    /**
+     * Volume rename that waits for confirmation. A new name mounts another Docker volume, and the data stays in the old one.
+     *
+     * @var array{storageId: int, from: string, to: string}|null
+     */
+    public ?array $pendingRename = null;
 
     protected $listeners = ['refreshVolumeList' => 'refreshList', 'refreshVolumeBackups' => 'refreshList'];
 
@@ -81,11 +89,13 @@ class All extends Component
             $this->resource->loadMissing('environment.project');
         }
 
+        $this->pendingRename = null;
         $this->rebuildForms();
+        $this->rebuildStaleVolumeContainers();
         $this->rebuildVolumeBackupMeta();
     }
 
-    public function submit(int $storageId): void
+    public function submit(int $storageId, bool $renameConfirmed = false): void
     {
         $this->authorize('update', $this->resource);
         $this->validateStorage($storageId);
@@ -98,7 +108,16 @@ class All extends Component
         }
 
         $form = $this->forms[$storageId];
-        if (! $storage->isSharedWithAnotherResource()) {
+        $isRename = ! $storage->isSharedWithAnotherResource() && $form['name'] !== $storage->name;
+        $rename = ['storageId' => $storageId, 'from' => $storage->name, 'to' => $form['name']];
+        if ($isRename && ! ($renameConfirmed && $this->pendingRename === $rename)) {
+            $this->pendingRename = $rename;
+
+            return;
+        }
+        $this->pendingRename = null;
+
+        if ($isRename) {
             $storage->name = $form['name'];
         }
         $storage->mount_path = $form['mountPath'];
@@ -115,6 +134,14 @@ class All extends Component
 
         $this->dispatch('configurationChanged');
         $this->dispatch('success', 'Storage updated successfully');
+    }
+
+    public function cancelRename(int $storageId): void
+    {
+        $this->authorize('view', $this->resource);
+        $storage = $this->findStorageOrFail($storageId);
+        $this->forms[$storageId]['name'] = $storage->name;
+        $this->pendingRename = null;
     }
 
     public function instantSave(int $storageId): void
@@ -218,7 +245,8 @@ class All extends Component
     /**
      * @return array<int, LocalPersistentVolume>
      */
-    public function getStoragesProperty(): array
+    #[Computed]
+    public function storages(): array
     {
         return $this->resource->persistentStorages
             ->sortBy('id')
@@ -244,10 +272,47 @@ class All extends Component
                     && ! $storage->isDeclaredInCompose(),
                 'canDeleteToApplyDriverOptions' => $this->canUpdate && $ignoresDriverOptions,
                 'replacedExternalVolume' => $this->isComposeOrService ? $storage->replacedExternalComposeVolume() : null,
+                'replacedHostPath' => $this->isComposeOrService ? $storage->replacedComposeHostPath() : null,
                 'ignoresDriverOptions' => $ignoresDriverOptions,
+                'usedByContainers' => [],
             ];
         }
         $this->forms = $forms;
+    }
+
+    /**
+     * Finds the containers that still use a stale volume. Docker Compose can keep such a volume
+     * in a container after the line was removed from the Compose file. After the entry is
+     * deleted, the next deployment starts that container without the data (#6875).
+     */
+    private function rebuildStaleVolumeContainers(): void
+    {
+        $staleNames = collect($this->forms)->filter(fn (array $form) => $form['canDeleteStale'])->pluck('name');
+        if ($staleNames->isEmpty()) {
+            return;
+        }
+        $server = $this->resource instanceof Application
+            ? $this->resource->destination->server
+            : $this->resource->service->server;
+        try {
+            $output = (string) instant_remote_process([remoteCommandWithTimeout("docker ps -a --no-trunc --format '{{.Names}} {{.Mounts}}'", 30)], $server, false, timeout: 45, maxAttempts: 1);
+        } catch (\Throwable) {
+            return;
+        }
+        $containers = collect(preg_split('/\R/', trim($output)))->filter()->mapWithKeys(function (string $line) {
+            [$name, $mounts] = array_pad(explode(' ', $line, 2), 2, '');
+
+            return [$name => explode(',', $mounts)];
+        });
+        foreach ($this->forms as $id => $form) {
+            if ($form['canDeleteStale']) {
+                $this->forms[$id]['usedByContainers'] = $containers
+                    ->filter(fn (array $mounts) => in_array($form['name'], $mounts, true))
+                    ->keys()
+                    ->values()
+                    ->all();
+            }
+        }
     }
 
     private function rebuildVolumeBackupMeta(): void
@@ -327,14 +392,12 @@ class All extends Component
     {
         $this->validate([
             "forms.{$storageId}.name" => ValidationPatterns::volumeNameRules(),
-            "forms.{$storageId}.mountPath" => ['required', 'string', 'regex:'.ValidationPatterns::DIRECTORY_PATH_PATTERN],
+            "forms.{$storageId}.mountPath" => ['required', ...ValidationPatterns::volumeMountPathRules()],
             "forms.{$storageId}.isPreviewSuffixEnabled" => 'required|boolean',
             "forms.{$storageId}.isReadOnlyMount" => 'required|boolean',
         ], array_merge(
             ValidationPatterns::volumeNameMessages(),
-            [
-                "forms.{$storageId}.mountPath.regex" => 'Mount path must start with / and only contain safe path characters.',
-            ]
+            ValidationPatterns::volumeMountPathMessages("forms.{$storageId}.mountPath")
         ), [
             "forms.{$storageId}.name" => 'name',
             "forms.{$storageId}.mountPath" => 'mount',

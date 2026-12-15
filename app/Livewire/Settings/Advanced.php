@@ -8,6 +8,7 @@ use App\Rules\ValidDnsServers;
 use App\Rules\ValidIpOrCidr;
 use App\Services\FileDownloadStorageService;
 use Illuminate\Foundation\Auth\Access\AuthorizesRequests;
+use Illuminate\Support\Facades\Validator;
 use Livewire\Attributes\Validate;
 use Livewire\Component;
 
@@ -129,6 +130,7 @@ class Advanced extends Component
         $this->avatar_storage_options = [
             ['value' => 'local', 'label' => 'Local storage'],
             ...S3Storage::query()
+                ->s3Only()
                 ->whereTeamId(0)
                 ->where('is_usable', true)
                 ->orderBy('name')
@@ -172,7 +174,7 @@ class Advanced extends Component
                         [$ip, $mask] = explode('/', $entry);
                         $isIpv6 = filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false;
                         $maxMask = $isIpv6 ? 128 : 32;
-                        if (filter_var($ip, FILTER_VALIDATE_IP) && is_numeric($mask) && $mask >= 0 && $mask <= $maxMask) {
+                        if (filter_var($ip, FILTER_VALIDATE_IP) && ctype_digit($mask) && $mask >= 0 && $mask <= $maxMask) {
                             return $entry;
                         }
                         $invalidEntries[] = $entry;
@@ -236,6 +238,17 @@ class Advanced extends Component
     {
         try {
             $this->authorize('update', $this->settings);
+            $allowedIpsValidator = Validator::make(
+                ['allowed_ips' => $this->allowed_ips],
+                ['allowed_ips' => $this->rules()['allowed_ips']],
+            );
+            if ($allowedIpsValidator->fails()) {
+                $message = $allowedIpsValidator->errors()->first('allowed_ips');
+                $this->addError('allowed_ips', $message);
+                $this->dispatch('error', $message);
+
+                return;
+            }
             $this->settings->is_registration_enabled = $this->is_registration_enabled;
             $this->settings->disable_registration_when_oauth_enabled = $this->disable_registration_when_oauth_enabled;
             $this->settings->do_not_track = $this->do_not_track;
@@ -271,6 +284,7 @@ class Advanced extends Component
 
         $storageId = (int) str($this->avatar_storage)->after('s3:')->value();
         $storage = S3Storage::query()
+            ->s3Only()
             ->whereTeamId(0)
             ->where('is_usable', true)
             ->find($storageId);
@@ -302,6 +316,7 @@ class Advanced extends Component
         }
 
         $storage = S3Storage::query()
+            ->s3Only()
             ->whereTeamId(0)
             ->where('is_usable', true)
             ->find($storageId);
@@ -406,7 +421,7 @@ class Advanced extends Component
             $maxMask = $isIpv6 ? 128 : 32;
 
             return filter_var($ip, FILTER_VALIDATE_IP) !== false
-                && is_numeric($mask)
+                && ctype_digit((string) $mask)
                 && (int) $mask >= 0
                 && (int) $mask <= $maxMask;
         }

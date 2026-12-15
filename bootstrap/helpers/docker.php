@@ -7,10 +7,13 @@ use App\Models\Server;
 use App\Models\Service;
 use App\Models\ServiceApplication;
 use App\Models\ServiceDatabase;
+use App\Models\StandaloneDocker;
+use App\Models\SwarmDocker;
 use App\Support\DomainPortOverrides;
 use App\Support\ValidationPatterns;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
 use Spatie\Url\Url;
@@ -127,7 +130,7 @@ function resolveContainerOwner(Collection $resources, Collection|array|string $l
  * @param  array<string, int>|null  $applicationIdsByUuid  Owners outside $applications, preloaded with
  *                                                         containerApplicationIdsByUuid(); null queries per call.
  */
-function resolveContainerApplicationId(Collection $applications, Collection|array|string $labels, ?array $applicationIdsByUuid = null): ?int
+function resolveContainerApplicationId(Server $server, Collection $applications, Collection|array|string $labels, ?array $applicationIdsByUuid = null): ?int
 {
     $labels = is_string($labels) ? format_docker_labels_to_json($labels) : collect($labels);
 
@@ -144,9 +147,7 @@ function resolveContainerApplicationId(Collection $applications, Collection|arra
         return $applicationIdsByUuid[$uuid] ?? null;
     }
 
-    $id = Application::withTrashed()->where('uuid', $uuid)->value('id');
-
-    return $id !== null ? (int) $id : null;
+    return applicationIdsOnServerByUuid($server, [$uuid])[$uuid] ?? null;
 }
 
 /**
@@ -157,7 +158,7 @@ function resolveContainerApplicationId(Collection $applications, Collection|arra
  * @param  iterable<Collection|array|string>  $containerLabels
  * @return array<string, int>
  */
-function containerApplicationIdsByUuid(Collection $applications, iterable $containerLabels): array
+function containerApplicationIdsByUuid(Server $server, Collection $applications, iterable $containerLabels): array
 {
     $uuids = [];
     foreach ($containerLabels as $labels) {
@@ -173,8 +174,24 @@ function containerApplicationIdsByUuid(Collection $applications, iterable $conta
         return [];
     }
 
+    return applicationIdsOnServerByUuid($server, array_keys($uuids));
+}
+
+/**
+ * Ids of the applications (including trashed ones) with the given UUIDs that deploy to $server, as primary
+ * or additional destination, keyed by UUID. Container labels are not trusted: a container on one server
+ * must not resolve to an application of another server or team.
+ *
+ * @param  array<int, string>  $uuids
+ * @return array<string, int>
+ */
+function applicationIdsOnServerByUuid(Server $server, array $uuids): array
+{
     return Application::withTrashed()
-        ->whereIn('uuid', array_keys($uuids))
+        ->whereIn('uuid', $uuids)
+        ->where(fn ($query) => $query
+            ->whereHasMorph('destination', [StandaloneDocker::class, SwarmDocker::class], fn ($destination) => $destination->where('server_id', $server->id))
+            ->orWhereIn('id', DB::table('additional_destinations')->where('server_id', $server->id)->select('application_id')))
         ->pluck('id', 'uuid')
         ->map(fn ($id) => (int) $id)
         ->all();
@@ -212,15 +229,24 @@ function resolveServiceContainerOwner(Collection $services, Collection|array $fl
     $subType = $labels->get('coolify.service.subType');
     $parts = $subType === 'database' ? $service->databases : $service->applications;
     $subUuid = $labels->get('coolify.service.subUuid');
-    if (filled($subUuid)) {
-        return [$service, $subType, $parts->firstWhere('uuid', $subUuid)];
+    $part = filled($subUuid) ? $parts->firstWhere('uuid', $subUuid) : null;
+    if ($part) {
+        return [$service, $subType, $part];
     }
 
+    // No UUID label, or the part was converted (application <-> database) after the container started:
+    // the compose service name stays the same, while the UUID and type labels change only on a restart.
+    $composeServiceName = $labels->get('com.docker.compose.service');
+    $otherParts = $subType === 'database' ? $service->applications : $service->databases;
     $legacySubId = $labels->get('coolify.service.subId');
-    $part = $parts->firstWhere('name', $labels->get('com.docker.compose.service'))
-        ?? (is_numeric($legacySubId) ? $parts->first(fn ($part) => (int) $part->id === (int) $legacySubId) : null);
+    $part = $parts->firstWhere('name', $composeServiceName)
+        ?? $otherParts->firstWhere('name', $composeServiceName)
+        ?? (blank($subUuid) && is_numeric($legacySubId) ? $parts->first(fn ($part) => (int) $part->id === (int) $legacySubId) : null);
+    if (! $part) {
+        return [$service, $subType, null];
+    }
 
-    return [$service, $subType, $part];
+    return [$service, $part instanceof ServiceDatabase ? 'database' : 'application', $part];
 }
 
 /**
@@ -276,6 +302,22 @@ function containerIdsByOwnerScript(string $type, string $uuid, array $extraFilte
     return 'container_ids=$({ '.implode('; ', $commands).'; } | sort -u)';
 }
 
+/**
+ * The pull requests (other than 0) that the `coolify.pullRequestId` labels of a container name, read from the
+ * comma-joined labels of `docker ps`. Coolify sets this label on every container that it starts, but a container
+ * also gets the labels of its image: an image can add a key that ends with `coolify.pullRequestId`, and a label value
+ * can contain `,coolify.pullRequestId=0`, because `docker ps` does not escape commas. So a container counts as a
+ * preview when any of these labels names a pull request.
+ *
+ * @return list<int>
+ */
+function containerPreviewPullRequestIds(string $labels): array
+{
+    preg_match_all('/(?:^|,)coolify\.pullRequestId=(\d+)/', $labels, $matches);
+
+    return array_values(array_unique(array_filter(array_map('intval', $matches[1]), fn (int $id) => $id !== 0)));
+}
+
 function getCurrentApplicationContainerStatus(Server $server, Application $application, ?int $pullRequestId = null, ?bool $includePullrequests = false): Collection
 {
     $containers = collect([]);
@@ -283,18 +325,10 @@ function getCurrentApplicationContainerStatus(Server $server, Application $appli
         $containers = containersOwnedBy($server, 'application', $application);
 
         $containers = $containers->map(function ($container) use ($pullRequestId, $includePullrequests) {
-            $labels = data_get($container, 'Labels');
-            $containerName = data_get($container, 'Names');
-            $hasPrLabel = str($labels)->contains('coolify.pullRequestId=');
-            $prLabelValue = null;
-
-            if ($hasPrLabel) {
-                preg_match('/coolify\.pullRequestId=(\d+)/', $labels, $matches);
-                $prLabelValue = $matches[1] ?? null;
-            }
+            $previewPullRequestIds = containerPreviewPullRequestIds((string) data_get($container, 'Labels'));
 
             // Treat pullRequestId=0 or missing label as base deployment (convention: 0 = no PR)
-            $isBaseDeploy = ! $hasPrLabel || (int) $prLabelValue === 0;
+            $isBaseDeploy = $previewPullRequestIds === [];
 
             // If we're looking for a specific PR and this is a base deployment, exclude it
             if ($pullRequestId !== null && $pullRequestId !== 0 && $isBaseDeploy) {
@@ -309,7 +343,7 @@ function getCurrentApplicationContainerStatus(Server $server, Application $appli
             if ($includePullrequests) {
                 return $container;
             }
-            if ($pullRequestId !== null && $pullRequestId !== 0 && (int) $prLabelValue === $pullRequestId) {
+            if ($pullRequestId !== null && $pullRequestId !== 0 && in_array($pullRequestId, $previewPullRequestIds, true)) {
                 return $container;
             }
 
@@ -322,6 +356,21 @@ function getCurrentApplicationContainerStatus(Server $server, Application $appli
     }
 
     return $containers;
+}
+
+/**
+ * Pick the container the proxy routes to when an application has several, as during a
+ * rolling update: running, ready (healthy or without a healthcheck) over starting or
+ * unhealthy, and the newest among equals, since the older one is about to be stopped.
+ */
+function selectServingContainer(Collection $containers): ?array
+{
+    $running = $containers->filter(fn ($container) => data_get($container, 'State') === 'running');
+    $ready = $running->reject(fn ($container) => str(data_get($container, 'Status'))->contains(['(health: starting)', '(unhealthy)']));
+
+    return ($ready->isEmpty() ? $running : $ready)
+        ->sortByDesc(fn ($container) => strtotime((string) data_get($container, 'CreatedAt')) ?: 0)
+        ->first();
 }
 
 function getCurrentServiceContainerStatus(Server $server, Service $service): Collection
@@ -507,6 +556,98 @@ function dockerRemoveCommand(string $container): string
     return dockerCommandIgnoringError($command, 'No such container:');
 }
 
+/**
+ * The `docker run` option that mounts a host file read-only. Unlike `-v`, `--mount` fails when Docker cannot see
+ * the source, so a missing file does not become an empty directory on the host and in the container.
+ */
+function dockerReadOnlyFileMountOption(string $source, string $target): string
+{
+    return '--mount '.escapeshellarg("type=bind,source={$source},target={$target},readonly");
+}
+
+/**
+ * Lists the containers of a Compose project, one JSON object per line, for composeContainersWithRemovedVolumes().
+ */
+function composeProjectMountsCommand(string $projectName): string
+{
+    $format = '{"name":{{json .Name}},"service":{{json (index .Config.Labels "com.docker.compose.service")}},"imageVolumes":{{json .Config.Volumes}},"mounts":{{json .Mounts}}}';
+
+    return 'docker ps -aq --filter '.escapeshellarg("label=com.docker.compose.project={$projectName}")
+        .' | xargs -r docker inspect --format '.escapeshellarg($format).' 2>/dev/null || true';
+}
+
+/**
+ * `docker compose up` gives a recreated container the mount of the old container at each path
+ * that the image declares with VOLUME. This also keeps a volume that the user deleted in Coolify,
+ * so its old data comes back (#6875). Returns the containers to remove before `up`.
+ *
+ * Only a volume that Coolify made (its name starts with "{uuid}_") and that has no storage row
+ * anymore counts. A volume that is only removed from the Compose file still has its row, and an
+ * external volume or a bind mount is not Coolify's, so Compose keeps using them as before.
+ *
+ * @param  string  $projectMounts  output of composeProjectMountsCommand()
+ * @param  array<string, mixed>  $composeServices  the services of the Compose file that `up` starts
+ * @param  list<string>  $storageNames  names of the storage rows that the resource still has
+ * @return array<string, string> container name => volume that the user deleted
+ */
+function composeContainersWithRemovedVolumes(string $projectMounts, array $composeServices, string $uuid, array $storageNames): array
+{
+    $normalize = fn (string $path): string => rtrim($path, '/') ?: '/';
+    $containers = [];
+    foreach (preg_split('/\R/', trim($projectMounts)) as $line) {
+        $container = json_decode($line, true);
+        $service = data_get($container, 'service');
+        if (! is_array($container) || ! is_string($service) || ! is_array(data_get($composeServices, $service))) {
+            continue;
+        }
+        $targets = composeServiceVolumeTargets(data_get($composeServices, "{$service}.volumes", []));
+        if ($targets === null) {
+            continue;
+        }
+        $imageVolumes = array_map($normalize, array_keys(data_get($container, 'imageVolumes') ?? []));
+        foreach (data_get($container, 'mounts') ?? [] as $mount) {
+            $name = (string) data_get($mount, 'Name');
+            $path = $normalize((string) data_get($mount, 'Destination'));
+            if (data_get($mount, 'Type') !== 'volume' || ! str_starts_with($name, "{$uuid}_") || in_array($name, $storageNames, true)
+                || ! in_array($path, $imageVolumes, true) || in_array($path, $targets, true)) {
+                continue;
+            }
+            $containers[ltrim((string) data_get($container, 'name'), '/')] = $name;
+        }
+    }
+
+    return $containers;
+}
+
+/**
+ * The container paths of the volumes of a Compose service, or null when a path is not literal
+ * (for example `${DATA_PATH}`).
+ *
+ * @return list<string>|null
+ */
+function composeServiceVolumeTargets(mixed $volumes): ?array
+{
+    $targets = [];
+    foreach (is_array($volumes) ? $volumes : [] as $volume) {
+        if (is_array($volume)) {
+            $target = data_get($volume, 'target');
+        } else {
+            // source:target:mode, where the source can contain colons, for example ${DATA:-/data}.
+            $parts = explode(':', (string) $volume);
+            if (count($parts) > 1 && preg_match('/^[a-zA-Z,]+$/', end($parts))) {
+                array_pop($parts);
+            }
+            $target = end($parts);
+        }
+        if (! is_string($target) || ! str_starts_with($target, '/')) {
+            return null;
+        }
+        $targets[] = rtrim($target, '/') ?: '/';
+    }
+
+    return $targets;
+}
+
 function dockerNetworkRemoveCommand(string $network): string
 {
     $command = 'docker network rm '.escapeShellValue($network);
@@ -550,15 +691,15 @@ function executeInDocker(string $containerId, string $command)
 function buildContainerStatusCommand(Server $server, string $container_id): string
 {
     if ($server->isSwarm()) {
-        return 'docker service ls --filter '.escapeshellarg("name={$container_id}")." --format '{{json .}}' ";
+        return remoteCommandWithTimeout('docker service ls --filter '.escapeshellarg("name={$container_id}")." --format '{{json .}}' ");
     }
 
-    return "docker inspect --format '{{json .}}' ".escapeshellarg($container_id);
+    return remoteCommandWithTimeout("docker inspect --format '{{json .}}' ".escapeshellarg($container_id));
 }
 
 function getContainerStatus(Server $server, string $container_id, bool $all_data = false, bool $throwError = false)
 {
-    $container = instant_remote_process([buildContainerStatusCommand($server, $container_id)], $server, $throwError);
+    $container = instant_remote_process([buildContainerStatusCommand($server, $container_id)], $server, $throwError, timeout: 30);
     if (! $container) {
         return 'exited';
     }
@@ -854,6 +995,7 @@ function fqdnLabelsForCaddy(string $network, string $uuid, Collection $domains, 
         } else {
             $labels->push("caddy_{$loop}.{$handle}.{$loop}_reverse_proxy={{upstreams}}");
         }
+        $labels->push("caddy_{$loop}.{$handle}.{$loop}_reverse_proxy.stream_close_delay=".CADDY_STREAM_CLOSE_DELAY);
         $labels->push("caddy_{$loop}.{$handle}={$path}*");
         if ($is_gzip_enabled) {
             $labels->push("caddy_{$loop}.encode=zstd gzip");
@@ -963,9 +1105,7 @@ function fqdnLabelsForTraefik(string $uuid, Collection $domains, bool $is_force_
     $labels = collect([]);
     $labels->push('traefik.enable=true');
     if ($is_gzip_enabled) {
-        // Not named `gzip`: containers that are not redeployed still declare the old `gzip`
-        // definition, and Traefik drops a middleware with conflicting definitions (#5076).
-        $labels->push('traefik.http.middlewares.gzip-sse.compress.excludedcontenttypes=text/event-stream');
+        $labels->push('traefik.http.middlewares.'.TRAEFIK_GZIP_MIDDLEWARE.'.compress.excludedcontenttypes='.implode(',', TRAEFIK_GZIP_EXCLUDED_CONTENT_TYPES));
     }
     $labels->push('traefik.http.middlewares.redirect-to-https.redirectscheme.scheme=https');
     // Every container declares the shared middleware, so a permanent variant needs its own name.
@@ -1081,7 +1221,7 @@ function fqdnLabelsForTraefik(string $uuid, Collection $domains, bool $is_force_
                         $middlewares->push("{$https_label}-stripprefix");
                     }
                     if ($is_gzip_enabled) {
-                        $middlewares->push('gzip-sse');
+                        $middlewares->push(TRAEFIK_GZIP_MIDDLEWARE);
                     }
                     if (str($image)->contains('ghost')) {
                         $middlewares->push("redir-ghost-{$uuid}");
@@ -1109,7 +1249,7 @@ function fqdnLabelsForTraefik(string $uuid, Collection $domains, bool $is_force_
                 } else {
                     $middlewares = collect([]);
                     if ($is_gzip_enabled) {
-                        $middlewares->push('gzip-sse');
+                        $middlewares->push(TRAEFIK_GZIP_MIDDLEWARE);
                     }
                     if (str($image)->contains('ghost')) {
                         $middlewares->push("redir-ghost-{$uuid}");
@@ -1174,7 +1314,7 @@ function fqdnLabelsForTraefik(string $uuid, Collection $domains, bool $is_force_
                         $middlewares->push("{$http_label}-stripprefix");
                     }
                     if ($is_gzip_enabled) {
-                        $middlewares->push('gzip-sse');
+                        $middlewares->push(TRAEFIK_GZIP_MIDDLEWARE);
                     }
                     if (str($image)->contains('ghost')) {
                         $middlewares->push("redir-ghost-{$uuid}");
@@ -1203,7 +1343,7 @@ function fqdnLabelsForTraefik(string $uuid, Collection $domains, bool $is_force_
                 } else {
                     $middlewares = collect([]);
                     if ($is_gzip_enabled) {
-                        $middlewares->push('gzip-sse');
+                        $middlewares->push(TRAEFIK_GZIP_MIDDLEWARE);
                     }
                     if (str($image)->contains('ghost')) {
                         $middlewares->push("redir-ghost-{$uuid}");
@@ -1277,6 +1417,7 @@ function generateLabelsApplication(Application $application, ?ApplicationPreview
                             http_basic_auth_password: $application->http_basic_auth_password,
                             http_basic_auth_bcrypt_cost: $application->http_basic_auth_bcrypt_cost,
                             noindex_domains: $noindexDomains,
+                            escape_redirect_replacement_for_compose: false,
                             domainPortOverrides: $application->domain_port_overrides ?? [],
                             certificate_resolver: $application->destination->server->traefikCertificateResolver($application->settings?->traefik_certificate_resolver),
                         ));
@@ -1926,36 +2067,32 @@ function stripCoolifyCustomFields(array $yamlCompose): array
     return $yamlCompose;
 }
 
-function validateComposeFile(string $compose, int $server_id): string|Throwable
+/**
+ * Check a Compose file with `docker compose config` on the server. The file goes to the command on
+ * stdin, so no temporary file is written and large files are not limited by the argument length.
+ * Relative paths (such as `extends.file`) resolve in $projectDirectory, as in the deployment.
+ *
+ * @throws RuntimeException With the exit code of the check when Docker Compose rejects the file (255: SSH failure)
+ */
+function checkComposeFileOnServer(string $compose, Server $server, ?string $projectDirectory = null): void
 {
-    $uuid = Str::random(18);
-    $server = Server::ownedByCurrentTeam()->find($server_id);
+    $yamlCompose = stripCoolifyCustomFields(parseDockerComposeYaml($compose));
+    $projectDirectoryOption = filled($projectDirectory) ? '--project-directory '.escapeshellarg($projectDirectory).' ' : '';
+    $command = ($server->isNonRoot() ? 'sudo ' : '')."docker compose {$projectDirectoryOption}-f - config --no-interpolate --no-path-resolution -q";
+    instant_remote_process_with_input($server, $command, Yaml::dump($yamlCompose, 10, 2));
+}
+
+/**
+ * @return string 'OK', or the error of checkComposeFileOnServer()
+ */
+function validateComposeFile(string $compose, Server $server, ?string $projectDirectory = null): string
+{
     try {
-        if (! $server) {
-            throw new Exception('Server not found');
-        }
-        $yaml_compose = parseDockerComposeYaml($compose);
-
-        // Remove Coolify's custom fields before Docker validation
-        $yaml_compose = stripCoolifyCustomFields($yaml_compose);
-
-        $base64_compose = base64_encode(Yaml::dump($yaml_compose));
-        instant_remote_process([
-            "echo {$base64_compose} | base64 -d | tee /tmp/{$uuid}.yml > /dev/null",
-            "chmod 600 /tmp/{$uuid}.yml",
-            "docker compose -f /tmp/{$uuid}.yml config --no-interpolate --no-path-resolution -q",
-            "rm /tmp/{$uuid}.yml",
-        ], $server);
+        checkComposeFileOnServer($compose, $server, $projectDirectory);
 
         return 'OK';
     } catch (Throwable $e) {
         return $e->getMessage();
-    } finally {
-        if (filled($server)) {
-            instant_remote_process([
-                "rm /tmp/{$uuid}.yml",
-            ], $server, throwError: false);
-        }
     }
 }
 
@@ -1992,12 +2129,12 @@ function buildContainerLogsCommand(Server $server, string $container_id, int|str
         $command .= ' --timestamps';
     }
 
-    return "{$command} ".escapeshellarg($container_id).' 2>&1';
+    return remoteCommandWithTimeout("{$command} ".escapeshellarg($container_id), 30).' 2>&1';
 }
 
 function getContainerLogs(Server $server, string $container_id, int|string $lines = 100, bool $showTimestamps = false): string
 {
-    $output = instant_remote_process([buildContainerLogsCommand($server, $container_id, $lines, $showTimestamps)], $server);
+    $output = instant_remote_process([buildContainerLogsCommand($server, $container_id, $lines, $showTimestamps)], $server, timeout: DOCKER_LOGS_LOCAL_TIMEOUT);
     $output = removeAnsiColors($output);
 
     return $output;
@@ -2082,10 +2219,20 @@ function escapeBashDoubleQuoted(?string $value): string
     //   - $0-$9 (positional parameters)
     // Invalid patterns to escape: $&, $#, $$, $*, $@, $!, $(, etc.
 
+    // Every other ${...} is escaped too. Bash evaluates the value of a variable, and runs the command
+    // substitutions in it, for ${VAR@P}, ${!VAR}, ${VAR:offset} and ${VAR[index]}, and runs a process
+    // substitution in a word. ${VAR:=word} assigns another variable. A brace that the value does not close
+    // would take the lines after it in the sourced file as its word.
+    // The word of ${VAR:-word}, ${VAR:+word} and ${VAR:?word} (with or without the colon, the forms that Docker
+    // Compose also interpolates) is plain text plus $VAR and ${VAR}: no backslash (by now every quote and
+    // backtick has one), single quote, brace, <( or >(.
+    $name = '[a-zA-Z_][a-zA-Z0-9_]*';
+    $word = '(?:[^\\\\\'${}<>]++|[<>](?!\()|\$[a-zA-Z_0-9]|\$\{'.$name.'\})*+';
+
     // Match $ followed by anything that's NOT a valid variable start
-    // Valid variable starts: letter, underscore, digit (for $0-$9), or open brace
+    // Valid variable starts: letter, underscore, digit (for $0-$9), or a complete brace expansion
     $escaped = preg_replace(
-        '/\$(?![a-zA-Z_0-9{])/',
+        '/\$(?![a-zA-Z_0-9]|\{'.$name.'(?::?[-+?]'.$word.')?\})/',
         '\\\$',
         $escaped
     );
@@ -2179,6 +2326,26 @@ function injectDockerComposeFlags(string $command, string $composeFilePath, stri
 }
 
 /**
+ * Whether a custom Docker Compose command reads only the Compose file and the .env file that
+ * injectDockerComposeFlags() adds: one `docker compose` command, not chained, without its own file, env file
+ * or project directory option. Quotes are ignored, as the shell removes them.
+ */
+function dockerComposeCommandReadsOnlyInjectedFiles(string $command): bool
+{
+    $words = preg_split('/\s+/', trim(str_replace(['"', "'"], ' ', $command)));
+    if (array_slice($words, 0, 2) !== ['docker', 'compose'] || str_contains($command, '&&') || str_contains($command, '||')) {
+        return false;
+    }
+    foreach ($words as $word) {
+        if (preg_match('/^(?:-[^-]*f|--(?:file|env-file|project-directory)(?:=|$))/', $word) === 1) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+/**
  * Inject build arguments right after build-related subcommands in docker/docker compose commands.
  * This ensures build args are only applied to build operations, not to push, pull, up, etc.
  *
@@ -2265,6 +2432,16 @@ function railpackBuilderBootstrapScript(): string
     return 'exec 8>/root/.docker/buildx/coolify-railpack-bootstrap.lock; flock -x 8; '
         .'DOCKER_CONFIG=/root/.docker docker buildx inspect --bootstrap coolify-railpack >/dev/null 2>&1; '
         .'flock -u 8';
+}
+
+/**
+ * Prune the build cache of the Railpack builder. Only a Railpack deployment creates the builder,
+ * so skip the prune when it does not exist. The prune fails on a stopped builder, so start it first.
+ */
+function railpackBuilderPruneScript(): string
+{
+    return 'if DOCKER_CONFIG=/root/.docker docker buildx inspect coolify-railpack >/dev/null 2>&1; then '
+        .railpackBuilderBootstrapScript().'; DOCKER_CONFIG=/root/.docker docker buildx prune --builder coolify-railpack -af; fi';
 }
 
 /**

@@ -3,6 +3,7 @@
 namespace App\Models;
 
 use App\Support\DomainPortOverrides;
+use App\Support\DomainUrlParts;
 use App\Support\ValidationPatterns;
 use App\Traits\HasRestartLimit;
 use App\Traits\ReleasesManagedDnsRecords;
@@ -46,7 +47,19 @@ class ApplicationPreview extends BaseModel
         'domain_dns_statuses' => 'array',
         'domain_port_overrides' => 'array',
         'keeps_production_values' => 'boolean',
+        'is_same_repository' => 'boolean',
     ];
+
+    /**
+     * Records whether the branch of the pull request is in the repository of the application. Only then
+     * does the preview deploy the Compose file of its pull request (ApplicationDeploymentJob::usesPullRequestComposeFile()).
+     */
+    public function recordSameRepository(bool $isSameRepository): void
+    {
+        if ($this->is_same_repository !== $isSameRepository) {
+            $this->forceFill(['is_same_repository' => $isSameRepository])->save();
+        }
+    }
 
     protected static function booted(): void
     {
@@ -195,7 +208,7 @@ class ApplicationPreview extends BaseModel
 
     public function persistentStorages()
     {
-        return $this->morphMany(LocalPersistentVolume::class, 'resource');
+        return $this->morphMany(LocalPersistentVolume::class, 'resource')->orderBy('id');
     }
 
     /**
@@ -206,8 +219,9 @@ class ApplicationPreview extends BaseModel
      */
     public function generate_preview_fqdn(bool $generateWithoutApplicationDomain = false, bool $keepExistingDomains = false)
     {
-        if ($keepExistingDomains && filled($this->fqdn)) {
-            $normalized = DomainPortOverrides::normalize($this->fqdn, $this->domain_port_overrides);
+        $existingFqdn = $keepExistingDomains ? $this->withoutApplicationDomains($this->fqdn) : null;
+        if (filled($existingFqdn)) {
+            $normalized = DomainPortOverrides::normalize($existingFqdn, $this->domain_port_overrides);
             $this->fqdn = $normalized['fqdn'];
             $this->domain_port_overrides = $normalized['overrides'];
             $this->save();
@@ -286,7 +300,7 @@ class ApplicationPreview extends BaseModel
         $previewPortOverrides = [];
         foreach ($serviceNames as $service_name) {
             $existingPreviewDomains = $keepExistingDomains
-                ? DomainPortOverrides::normalize(getComposeServiceDomainString($previewDomains, $service_name), $this->domain_port_overrides)
+                ? DomainPortOverrides::normalize($this->withoutApplicationDomains(getComposeServiceDomainString($previewDomains, $service_name)), $this->domain_port_overrides)
                 : ['fqdn' => null, 'overrides' => null];
             if (filled($existingPreviewDomains['fqdn'])) {
                 $docker_compose_domains = putComposeServiceDomain(
@@ -364,6 +378,47 @@ class ApplicationPreview extends BaseModel
     }
 
     /**
+     * Remove the domains of the application from a comma-separated list of preview domains.
+     * A preview with a domain of its application gets a router with the same rule and takes its traffic.
+     */
+    private function withoutApplicationDomains(?string $fqdn): ?string
+    {
+        if (blank($fqdn)) {
+            return null;
+        }
+
+        $applicationDomains = collect(json_decode($this->application->docker_compose_domains ?: '[]', true) ?: [])
+            ->map(fn (mixed $entry): ?string => composeDomainEntryString($entry))
+            ->push($this->application->fqdn)
+            ->filter()
+            ->flatMap(fn (string $domains): array => explode(',', $domains))
+            ->map(fn (string $domain): string => self::routingKey($domain))
+            ->filter()
+            ->all();
+
+        $kept = collect(explode(',', $fqdn))
+            ->map(fn (string $domain): string => trim($domain))
+            ->filter()
+            ->reject(fn (string $domain): bool => in_array(self::routingKey($domain), $applicationDomains, true))
+            ->implode(',');
+
+        return $kept === '' ? null : $kept;
+    }
+
+    /**
+     * The host and path that the proxy routes on: scheme, port, case, and a trailing slash do not matter.
+     */
+    private static function routingKey(string $domain): string
+    {
+        $parts = DomainUrlParts::split(trim($domain));
+        if ($parts['host'] === '') {
+            return '';
+        }
+
+        return strtolower($parts['host']).rtrim($parts['path'], '/');
+    }
+
+    /**
      * @return array{url: string, port: ?int}
      */
     public function generatedPreviewDomain(string $sourceDomain): array
@@ -393,7 +448,7 @@ class ApplicationPreview extends BaseModel
     }
 
     /**
-     * Original compose service names for this preview (PR suffix stripped), excluding database images.
+     * Compose service names for this preview (the PR suffix of the legacy parser stripped), excluding database images.
      *
      * @return list<string>
      */
@@ -411,9 +466,9 @@ class ApplicationPreview extends BaseModel
                 continue;
             }
 
-            $names[] = str((string) $serviceName)
-                ->replaceLast('-pr-'.$this->pull_request_id, '')
-                ->toString();
+            $names[] = $this->application->renamesPreviewComposeServices()
+                ? str((string) $serviceName)->replaceLast('-pr-'.$this->pull_request_id, '')->toString()
+                : (string) $serviceName;
         }
 
         return array_values(array_unique($names));

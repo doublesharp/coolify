@@ -9,7 +9,12 @@ use Symfony\Component\Process\Process as NativeProcess;
 
 function resourceSleepLocalTransport(string $directory, string $proxyName): void
 {
-    config(['constants.ssh.mux_enabled' => false, 'constants.coolify.base_config_path' => $directory]);
+    config([
+        'constants.ssh.mux_enabled' => false,
+        // This transport runs local commands and has no SSH host key to learn.
+        'constants.ssh.host_key_checking' => 'off',
+        'constants.coolify.base_config_path' => $directory,
+    ]);
     Process::fake(function (PendingProcess $process) use ($directory, $proxyName) {
         $command = (string) $process->command;
         if (str_contains($command, ' scp ')) {
