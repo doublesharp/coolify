@@ -154,6 +154,8 @@ beforeEach(function () {
         'team_id' => $this->team->id,
         'private_key_id' => PrivateKey::factory()->create(['team_id' => $this->team->id])->id,
     ]);
+    // A pinned host key, as a server has once its key is learned. Otherwise the first command first reads the host key.
+    $this->server->settings()->update(['ssh_host_key' => 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl']);
     $this->destination = StandaloneDocker::query()->where('server_id', $this->server->id)->firstOrFail();
     $project = Project::factory()->create(['team_id' => $this->team->id]);
     $this->environment = Environment::factory()->create(['project_id' => $project->id]);
@@ -318,11 +320,33 @@ test('a Compose deployment does not write storages without Coolify content', fun
     'host file' => [['is_host_file' => true]],
     'file from the Git repository' => [['is_based_on_git' => true]],
     'directory' => [['is_directory' => true, 'content' => null]],
-    'file without content' => [['content' => null]],
-    'file with empty content' => [['content' => '']],
     'binary file placeholder' => [['content' => LocalFileVolume::BINARY_PLACEHOLDER]],
     'too large file placeholder' => [['content' => LocalFileVolume::TOO_LARGE_PLACEHOLDER]],
 ]);
+
+test('a Compose deployment creates a missing file without content as an empty file', function (array $attributes, string $state) {
+    $volume = contentFilesVolume($this->application, 'config/prometheus.yml', $attributes);
+    fakeContentFilesServer([$volume->fs_path => $state]);
+
+    runComposeStart($this);
+
+    Process::assertRan(fn ($process) => str_contains(remoteProcessScript($process), 'touch '.escapeshellarg($volume->fs_path)));
+    expect(ContentFilesUpRecorder::indexOf('ssh', 'touch '))->toBeLessThan(ContentFilesUpRecorder::indexOf('deployment', ' up -d'))
+        ->and($volume->fresh()->is_directory)->toBeFalsy();
+})->with([
+    'file without content' => [['content' => null]],
+    'file with empty content' => [['content' => '']],
+])->with(['missing', 'empty-directory']);
+
+test('a Compose deployment keeps an existing file without content', function () {
+    $volume = contentFilesVolume($this->application, 'config/prometheus.yml', ['content' => null]);
+    fakeContentFilesServer([$volume->fs_path => 'file']);
+
+    runComposeStart($this);
+
+    Process::assertDidntRun(fn ($process) => str_contains(remoteProcessScript($process), 'touch '));
+    contentFilesAssertNoWrite();
+});
 
 test('a pull request deployment writes the preview content file path', function () {
     $volume = contentFilesVolume($this->application, 'config/app.conf');
@@ -624,6 +648,40 @@ test('the server file sync still marks a storage without content as a directory'
     getFilesystemVolumesFromServer($this->application->fresh(), isInit: true);
 
     expect($volume->fresh()->is_directory)->toBeTruthy();
+});
+
+test('the server file sync reads the content of a file storage that has no content from the server', function () {
+    $volume = contentFilesVolume($this->application, 'conf/app.conf', ['content' => null]);
+    Process::fake(function ($process) use ($volume) {
+        $command = remoteProcessScript($process);
+        ContentFilesUpRecorder::$commands[] = ['ssh', $command];
+
+        return match (true) {
+            str_contains($command, 'empty-directory') => Process::result(output: '1:file'),
+            str_contains($command, 'readlink -f') => Process::result(output: 'OK'),
+            str_contains($command, 'test -f '.escapeshellarg($volume->fs_path)) => Process::result(output: 'OK'),
+            str_contains($command, 'stat -c%s') => Process::result(output: '12'),
+            str_contains($command, 'head -c') => Process::result(output: CONTENT_FILES_UP_CONTENT),
+            default => Process::result(output: ''),
+        };
+    });
+
+    getFilesystemVolumesFromServer($this->application->fresh(), isInit: true);
+
+    expect($volume->fresh())
+        ->is_directory->toBeFalsy()
+        ->content->toBe(CONTENT_FILES_UP_CONTENT);
+    contentFilesAssertNoWrite();
+});
+
+test('the server file sync does not read a file storage that has content', function () {
+    $volume = contentFilesVolume($this->application, 'conf/app.conf');
+    fakeContentFilesServer([$volume->fs_path => 'file']);
+
+    getFilesystemVolumesFromServer($this->application->fresh(), isInit: true);
+
+    expect($volume->fresh()->content)->toBe(CONTENT_FILES_UP_CONTENT);
+    Process::assertDidntRun(fn ($process) => str_contains(remoteProcessScript($process), 'head -c'));
 });
 
 test('starting a service runs its commands on the deployment queue', function (bool $selfHosted, string $queue) {

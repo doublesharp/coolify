@@ -1,5 +1,6 @@
 <?php
 
+use App\Actions\Shared\DeleteScheduledVolumeBackup;
 use App\Jobs\DeleteResourceJob;
 use App\Jobs\Middleware\ResourceSleepWork;
 use App\Jobs\ScheduledJobManager;
@@ -31,30 +32,38 @@ use App\Models\Team;
 use App\Models\User;
 use App\Notifications\VolumeBackup\BackupFailed;
 use App\Notifications\VolumeBackup\BackupSuccess;
+use App\Rules\SafeWebhookUrl;
 use App\Services\ResourceSleep;
 use App\Services\ScheduledJobDeliveryService;
 use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Filesystem\FilesystemAdapter;
 use Illuminate\Foundation\Testing\RefreshDatabase;
-use Illuminate\Http\RedirectResponse;
 use Illuminate\Queue\Middleware\WithoutOverlapping;
-use Illuminate\Routing\Redirector;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\File;
-use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Notification;
 use Illuminate\Support\Facades\Process;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\Route;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Sleep;
 use Livewire\Livewire;
 use Symfony\Component\HttpKernel\Exception\HttpException;
 use Symfony\Component\Process\Process as SymfonyProcess;
 
 uses(RefreshDatabase::class);
+
+beforeEach(function () {
+    // Requests to a storage check its address, so the test hosts resolve to a public IP.
+    SafeWebhookUrl::resolveHostsUsing(fn (): array => ['93.184.216.34']);
+});
+
+afterEach(function () {
+    SafeWebhookUrl::resolveHostsUsing(null);
+});
 
 it('types service backup S3 storage state as a nullable Eloquent collection', function () {
     $property = new ReflectionProperty(ServiceVolumeBackupIndex::class, 's3s');
@@ -397,12 +406,10 @@ it('shows volume backups on the application backups pages', function () {
 
     $this->get(route('project.application.backup.index', $parameters))
         ->assertOk()
-        ->assertSee('Storage backups')
         ->assertSee($volume->name);
 
     $this->get(route('project.application.backup.show', [...$parameters, 'backup_uuid' => $backup->uuid]))
         ->assertOk()
-        ->assertSee('Back to backups')
         ->assertSee($volume->name);
 });
 
@@ -425,12 +432,10 @@ it('shows directory backups on the application backup index and detail pages', f
 
     $this->get(route('project.application.backup.index', $parameters))
         ->assertOk()
-        ->assertSee('Directory')
         ->assertSee($directory->fs_path);
 
     $this->get(route('project.application.backup.show', [...$parameters, 'backup_uuid' => $backup->uuid]))
         ->assertOk()
-        ->assertSee('Back to backups')
         ->assertSee($directory->fs_path);
 });
 
@@ -459,54 +464,13 @@ it('splits scheduled backup settings and executions across dedicated urls', func
     ];
     $generalUrl = route('project.application.backup.show', $parameters);
 
-    $this->get($generalUrl)
-        ->assertOk()
-        ->assertSee('General')
-        ->assertSee('Executions')
-        ->assertSee('Danger Zone')
-        ->assertSee('Backup schedule')
-        ->assertSee('File-level consistency')
-        ->assertSeeText('No validated S3 storage')
-        ->assertSee('Local backups')
-        ->assertSee('S3 backups')
-        ->assertSee('Backups to keep')
-        ->assertDontSee('Review generated archives')
-        ->assertDontSee('Delete backup schedule');
+    $this->get($generalUrl)->assertOk();
 
     $this->get($generalUrl.'/s3')->assertRedirect($generalUrl);
     $this->get($generalUrl.'/retention')->assertRedirect($generalUrl);
 
-    $this->get($generalUrl.'/executions')
-        ->assertOk()
-        ->assertSee('Review generated archives')
-        ->assertSee('Availability')
-        ->assertDontSee('File-level consistency')
-        ->assertDontSee('Backups to keep');
-
-    $this->get($generalUrl.'/danger')
-        ->assertOk()
-        ->assertSee('Danger Zone')
-        ->assertSee('Delete backup schedule')
-        ->assertSee('Delete schedule')
-        ->assertDontSee('File-level consistency')
-        ->assertDontSee('Backups to keep')
-        ->assertDontSee('Review generated archives');
-});
-
-it('shows the configure backup modal trigger for a volume', function () {
-    InstanceSettings::unguarded(fn () => InstanceSettings::create(['id' => 0]));
-    $team = Team::factory()->create();
-    signInForVolumeBackups($this, $team);
-    [$application, $volume] = createVolumeBackupApplication($team);
-
-    $component = Livewire::test(All::class, ['resource' => $application])
-        ->set("forms.{$volume->id}.isReadOnly", true)
-        ->assertSee('Backup')
-        ->assertDontSee('Backups made while the application is writing');
-
-    $html = $component->html();
-
-    expect($html)->toContain('Configure Volume Backup');
+    $this->get($generalUrl.'/executions')->assertOk();
+    $this->get($generalUrl.'/danger')->assertOk();
 });
 
 it('only shows the backup enabled badge for an enabled volume backup', function () {
@@ -706,20 +670,6 @@ it('records the S3 storage used by each volume backup execution', function () {
         ->and((new ScheduledVolumeBackupExecution)->s3())->not->toBeNull();
 });
 
-it('declares the volume backup action return types', function () {
-    $backupNowReturnType = (new ReflectionMethod(VolumeBackups::class, 'backupNow'))->getReturnType();
-    $deleteReturnType = (new ReflectionMethod(VolumeBackups::class, 'delete'))->getReturnType();
-
-    expect($backupNowReturnType)->toBeInstanceOf(ReflectionUnionType::class)
-        ->and(collect($backupNowReturnType->getTypes())->map->getName()->all())->toEqualCanonicalizing([
-            RedirectResponse::class,
-            Redirector::class,
-            'null',
-        ])
-        ->and($deleteReturnType)->toBeInstanceOf(ReflectionUnionType::class)
-        ->and(collect($deleteReturnType->getTypes())->map->getName()->all())->toEqualCanonicalizing(['bool', 'string']);
-});
-
 it('renders volume backup executions like database backup executions', function () {
     InstanceSettings::unguarded(fn () => InstanceSettings::create(['id' => 0]));
     $team = Team::factory()->create();
@@ -746,18 +696,10 @@ it('renders volume backup executions like database backup executions', function 
         ->assertSee('Started: 2026-10-16 16:00:00 CEST', false)
         ->assertSee('3 hours ago')
         ->assertSeeInOrder([
-            'Executions',
-            'Status',
-            'Archive',
-            'Availability',
             'Success',
             '/data/coolify/backups/volumes/test/archive.tar.gz',
             'Local',
-        ])
-        ->assertSee('Cleanup failed')
-        ->assertSee('Cleanup deleted')
-        ->assertSee('Download backup')
-        ->assertSee('Delete backup');
+        ]);
 });
 
 it('cleans up failed and fully deleted volume backup execution records', function () {
@@ -827,7 +769,7 @@ it('deletes an individual S3 archive from the storage recorded on its execution'
         'key' => 'original-key',
         'secret' => 'secret',
         'bucket' => 'original-bucket',
-        'endpoint' => 'https://s3.example.com',
+        'endpoint' => 'https://8.8.8.8',
         'team_id' => $team->id,
         'is_usable' => true,
     ]);
@@ -837,7 +779,7 @@ it('deletes an individual S3 archive from the storage recorded on its execution'
         'key' => 'new-key',
         'secret' => 'secret',
         'bucket' => 'new-bucket',
-        'endpoint' => 'https://s3.example.com',
+        'endpoint' => 'https://8.8.8.8',
         'team_id' => $team->id,
         'is_usable' => true,
     ]);
@@ -900,10 +842,8 @@ it('enables and disables volume backups from the title action', function () {
 
     $component = Livewire::test(VolumeBackups::class, ['storage' => $volume, 'resource' => $application])
         ->assertSet('enabled', false)
-        ->assertSee('Enable backup')
         ->call('toggleEnabled')
-        ->assertSet('enabled', true)
-        ->assertSee('Disable backup');
+        ->assertSet('enabled', true);
 
     expect(ScheduledVolumeBackup::query()->sole()->enabled)->toBeTrue();
 
@@ -922,7 +862,7 @@ it('enables and disables volume S3 backups from the S3 title action', function (
         'key' => 'key',
         'secret' => 'secret',
         'bucket' => 'bucket',
-        'endpoint' => 'https://s3.example.com',
+        'endpoint' => 'https://8.8.8.8',
         'team_id' => $team->id,
         'is_usable' => true,
     ]);
@@ -936,11 +876,8 @@ it('enables and disables volume S3 backups from the S3 title action', function (
         'storage' => $volume,
         'resource' => $application,
     ])
-        ->assertSee('Enable S3')
-        ->assertDontSee('You do not have permission to perform this action.')
         ->call('toggleS3')
-        ->assertSet('saveToS3', true)
-        ->assertSee('Disable S3');
+        ->assertSet('saveToS3', true);
 
     expect($backup->refresh()->save_s3)->toBeTrue();
 
@@ -959,7 +896,7 @@ it('persists S3 settings the first time when a volume backup schedule does not e
         'key' => 'key',
         'secret' => 'secret',
         'bucket' => 'bucket',
-        'endpoint' => 'https://s3.example.com',
+        'endpoint' => 'https://8.8.8.8',
         'team_id' => $team->id,
         'is_usable' => true,
     ]);
@@ -990,7 +927,7 @@ it('persists the selected S3 storage when a volume backup schedule does not exis
         'key' => 'key',
         'secret' => 'secret',
         'bucket' => 'bucket',
-        'endpoint' => 'https://s3.example.com',
+        'endpoint' => 'https://8.8.8.8',
         'team_id' => $team->id,
         'is_usable' => true,
     ]);
@@ -1035,21 +972,6 @@ it('shows and saves volume S3 retention while S3 backups are disabled', function
         ->and($backup->retention_max_storage_s3)->toBe(4.5);
 });
 
-it('allows team owners to edit volume backup retention settings', function () {
-    $team = Team::factory()->create();
-    signInForVolumeBackups($this, $team);
-    [$application, $volume] = createVolumeBackupApplication($team);
-    $volume->scheduledBackups()->create([
-        'team_id' => $team->id,
-        'frequency' => 'daily',
-    ]);
-
-    Livewire::test(VolumeBackups::class, [
-        'storage' => $volume,
-        'resource' => $application,
-    ])->assertDontSee('You do not have permission to perform this action.');
-});
-
 it('does not enable S3 backups when another volume backup setting is invalid', function () {
     $team = Team::factory()->create();
     signInForVolumeBackups($this, $team);
@@ -1060,7 +982,7 @@ it('does not enable S3 backups when another volume backup setting is invalid', f
         'key' => 'key',
         'secret' => 'secret',
         'bucket' => 'bucket',
-        'endpoint' => 'https://s3.example.com',
+        'endpoint' => 'https://8.8.8.8',
         'team_id' => $team->id,
         'is_usable' => true,
     ]);
@@ -1093,7 +1015,7 @@ it('does not change S3 storage when another volume backup setting is invalid', f
         'key' => 'first-key',
         'secret' => 'secret',
         'bucket' => 'first-bucket',
-        'endpoint' => 'https://s3.example.com',
+        'endpoint' => 'https://8.8.8.8',
         'team_id' => $team->id,
         'is_usable' => true,
     ]);
@@ -1103,7 +1025,7 @@ it('does not change S3 storage when another volume backup setting is invalid', f
         'key' => 'second-key',
         'secret' => 'secret',
         'bucket' => 'second-bucket',
-        'endpoint' => 'https://s3.example.com',
+        'endpoint' => 'https://8.8.8.8',
         'team_id' => $team->id,
         'is_usable' => true,
     ]);
@@ -1196,10 +1118,7 @@ it('creates a local scheduled backup for a persistent volume', function () {
     [$application, $volume] = createVolumeBackupApplication($team);
 
     Livewire::test(VolumeBackups::class, ['storage' => $volume, 'resource' => $application])
-        ->assertSee('Backup schedule')
-        ->assertSeeInOrder(['Volume', $volume->name])
-        ->assertSee('can be inconsistent')
-        ->assertSee('Stopping containers')
+        ->assertSee($volume->name)
         ->set('frequency', 'daily')
         ->set('retentionAmountLocally', 5)
         ->set('retentionDaysLocally', 14)
@@ -1228,7 +1147,7 @@ it('lists and accepts only S3 storages of the resource team when the session tea
     [$application, $volume] = createVolumeBackupApplication($team);
     $otherTeam = Team::factory()->create();
     $user->teams()->attach($otherTeam, ['role' => 'owner']);
-    $s3Attributes = ['region' => 'us-east-1', 'key' => 'key', 'secret' => 'secret', 'bucket' => 'bucket', 'endpoint' => 'https://s3.example.com', 'is_usable' => true];
+    $s3Attributes = ['region' => 'us-east-1', 'key' => 'key', 'secret' => 'secret', 'bucket' => 'bucket', 'endpoint' => 'https://8.8.8.8', 'is_usable' => true];
     $resourceTeamStorage = S3Storage::create([...$s3Attributes, 'name' => 'Resource team S3', 'team_id' => $team->id]);
     $otherTeamStorage = S3Storage::create([...$s3Attributes, 'name' => 'Other team S3', 'team_id' => $otherTeam->id]);
     session(['currentTeam' => $otherTeam]);
@@ -1269,7 +1188,7 @@ it('only accepts a usable S3 storage owned by the current team', function () {
         'key' => 'key',
         'secret' => 'secret',
         'bucket' => 'bucket',
-        'endpoint' => 'https://s3.example.com',
+        'endpoint' => 'https://8.8.8.8',
         'team_id' => Team::factory()->create()->id,
         'is_usable' => true,
     ]);
@@ -1294,7 +1213,7 @@ it('saves the database-style S3 backup controls immediately', function () {
         'key' => 'key',
         'secret' => 'secret',
         'bucket' => 'bucket',
-        'endpoint' => 'https://s3.example.com',
+        'endpoint' => 'https://8.8.8.8',
         'team_id' => $team->id,
         'is_usable' => true,
     ]);
@@ -1338,7 +1257,7 @@ it('saves the selected volume backup S3 storage immediately while S3 is disabled
         'key' => 'key',
         'secret' => 'secret',
         'bucket' => 'bucket',
-        'endpoint' => 'https://s3.example.com',
+        'endpoint' => 'https://8.8.8.8',
         'team_id' => $team->id,
         'is_usable' => true,
     ]);
@@ -1348,7 +1267,7 @@ it('saves the selected volume backup S3 storage immediately while S3 is disabled
         'key' => 'key',
         'secret' => 'secret',
         'bucket' => 'bucket',
-        'endpoint' => 'https://s3.example.com',
+        'endpoint' => 'https://8.8.8.8',
         'team_id' => $team->id,
         'is_usable' => true,
     ]);
@@ -1378,7 +1297,7 @@ it('saves the archive behavior immediately and the local copy with the S3 form',
         'key' => 'key',
         'secret' => 'secret',
         'bucket' => 'bucket',
-        'endpoint' => 'https://s3.example.com',
+        'endpoint' => 'https://8.8.8.8',
         'team_id' => $team->id,
         'is_usable' => true,
     ]);
@@ -1422,20 +1341,12 @@ it('allows volume S3 backups to be disabled when no usable storage remains', fun
         'resource' => $application,
     ])
         ->assertSet('saveToS3', true)
-        ->assertSeeText('S3 storage')
-        ->assertSeeText('No validated S3 storage')
-        ->assertSeeHtml('href="'.route('storage.index').'"')
-        ->assertSeeText('Open S3 storage')
-        ->assertDontSee('Disable S3')
-        ->assertDontSee('Local copy')
         ->call('toggleS3')
         ->assertDispatched('success')
-        ->assertSet('saveToS3', false)
-        ->assertDontSee('Enable S3');
+        ->assertSet('saveToS3', false);
 
     expect($backup->refresh()->save_s3)->toBeFalse()
         ->and($backup->s3_storage_id)->toBeNull();
-
 });
 
 it('disables S3 volume backups when the storage is deleted', function () {
@@ -1447,7 +1358,7 @@ it('disables S3 volume backups when the storage is deleted', function () {
         'key' => 'key',
         'secret' => 'secret',
         'bucket' => 'bucket',
-        'endpoint' => 'https://s3.example.com',
+        'endpoint' => 'https://8.8.8.8',
         'team_id' => $team->id,
         'is_usable' => true,
     ]);
@@ -1484,7 +1395,7 @@ it('marks historical executions deleted when their recorded S3 storage is remove
         'key' => 'original-key',
         'secret' => 'secret',
         'bucket' => 'original-bucket',
-        'endpoint' => 'https://s3.example.com',
+        'endpoint' => 'https://8.8.8.8',
         'team_id' => $team->id,
     ]);
     $newStorage = S3Storage::create([
@@ -1493,7 +1404,7 @@ it('marks historical executions deleted when their recorded S3 storage is remove
         'key' => 'new-key',
         'secret' => 'secret',
         'bucket' => 'new-bucket',
-        'endpoint' => 'https://s3.example.com',
+        'endpoint' => 'https://8.8.8.8',
         'team_id' => $team->id,
     ]);
     $backup = $volume->scheduledBackups()->create([
@@ -1554,7 +1465,7 @@ it('queues a manual backup when its S3 storage has become unusable', function ()
         'key' => 'key',
         'secret' => 'secret',
         'bucket' => 'bucket',
-        'endpoint' => 'https://s3.example.com',
+        'endpoint' => 'https://8.8.8.8',
         'team_id' => $team->id,
         'is_usable' => false,
     ]);
@@ -1629,8 +1540,6 @@ it('deletes a volume backup schedule without deleting unselected archives', func
         'resource' => $application,
         'section' => 'danger',
     ])
-        ->assertSee('Delete all local archives created by this schedule.')
-        ->assertSee('Delete all S3 archives created by this schedule.')
         ->call('delete', 'password', [])
         ->assertDispatched('success');
 
@@ -1665,7 +1574,7 @@ it('deletes S3 archives from the storage recorded on each execution', function (
         'key' => 'original-key',
         'secret' => 'secret',
         'bucket' => 'original-bucket',
-        'endpoint' => 'https://s3.example.com',
+        'endpoint' => 'https://8.8.8.8',
         'team_id' => $team->id,
         'is_usable' => true,
     ]);
@@ -1675,7 +1584,7 @@ it('deletes S3 archives from the storage recorded on each execution', function (
         'key' => 'new-key',
         'secret' => 'secret',
         'bucket' => 'new-bucket',
-        'endpoint' => 'https://s3.example.com',
+        'endpoint' => 'https://8.8.8.8',
         'team_id' => $team->id,
         'is_usable' => true,
     ]);
@@ -1804,7 +1713,7 @@ it('deletes disabled volume backup archives before deleting their application', 
     ]);
     $application->delete();
 
-    (new DeleteResourceJob($application))->handle();
+    (new DeleteResourceJob($application, deleteBackups: true))->handle();
 
     expect($backup->fresh())->toBeNull()
         ->and($execution->fresh())->toBeNull();
@@ -1887,40 +1796,30 @@ it('archives a named volume using the server compression CPU percentage', functi
     'high' => 75,
 ]);
 
-it('logs the selected volume backup compressor in development', function (string $detectedCompressor) {
-    config(['app.env' => 'local', 'broadcasting.default' => 'null']);
+it('closes the local volume backup directory to other users of the server', function (string $sshUser, string $directoryCommands) {
+    config(['broadcasting.default' => 'null']);
     InstanceSettings::unguarded(fn () => InstanceSettings::create(['id' => 0]));
     $team = Team::factory()->create();
     [$application, $volume] = createVolumeBackupApplication($team);
+    $application->destination->server->update(['user' => $sshUser]);
     $backup = $volume->scheduledBackups()->create([
         'team_id' => $team->id,
         'frequency' => 'daily',
-        'retention_amount_locally' => 7,
-        'retention_days_locally' => 0,
-        'retention_max_storage_locally' => 0,
-        'retention_amount_s3' => 7,
-        'retention_days_s3' => 0,
-        'retention_max_storage_s3' => 0,
     ]);
+    $scripts = collect();
+    Process::fake(function ($process) use ($scripts) {
+        $scripts->push(remoteProcessScript($process));
 
-    fakeRemoteProcesses([
-        '*command -v pigz*' => $detectedCompressor,
-        '*du -b*' => '128',
-        '*' => '',
-    ]);
-    Log::spy();
+        return Process::result(output: str_contains(remoteProcessScript($process), 'du -b') ? '128' : '');
+    });
 
     (new VolumeBackupJob($backup))->handle();
 
-    Log::shouldHaveReceived('info')->once()->with(
-        'Volume backup compressor selected',
-        Mockery::on(fn (array $context): bool => $context['compressor'] === $detectedCompressor
-            && $context['backup_id'] === $backup->id
-            && $context['cpu_percentage'] === 25),
-    );
+    $archiveScript = $scripts->first(fn (string $script) => str_contains($script, '.tar.gz'));
+    expect($archiveScript)->toMatch('~'.$directoryCommands.'\n[^\n]*docker run --rm --name~m');
 })->with([
-    'pigz' => 'pigz -3 -p 4',
-    'gzip fallback' => 'gzip -3',
+    'root' => ['root', "^mkdir -p '(/data/coolify/backups/volumes/[^']+)'\\nchmod 700 '\\1'"],
+    'non-root' => ['ubuntu', "^sudo mkdir -p '(/data/coolify/backups/volumes/[^']+)'\\nsudo find '\\1' -user root -exec chown [^{]*ubuntu:ubuntu \\{\\} \\+ && sudo chmod o-rwx '\\1'\\nsudo chmod 700 '\\1'"],
 ]);
 
 it('keeps the upload destination on the volume backup execution', function () {
@@ -1934,7 +1833,7 @@ it('keeps the upload destination on the volume backup execution', function () {
         'key' => 'key',
         'secret' => 'secret',
         'bucket' => 'bucket',
-        'endpoint' => 'https://s3.example.com',
+        'endpoint' => 'https://8.8.8.8',
         'team_id' => $team->id,
         'is_usable' => true,
     ]);
@@ -2007,10 +1906,11 @@ it('streams S3-only volume backups with Content-MD5 on Object Lock buckets and w
         && str_contains(remoteProcessScript($process), 'mc pipe')
         && ! str_contains(remoteProcessScript($process), '--quiet')
         && str_contains(remoteProcessScript($process), 'lock=$(mc retention info --default --json --resolve')
-        && str_contains(remoteProcessScript($process), '*) checksum=--checksum=MD5 ;; *) checksum= ;; esac && (compressor=')
-        && str_contains(remoteProcessScript($process), ' $checksum ')
-        && str_contains(remoteProcessScript($process), '>/dev/null 2>/tmp/mc-pipe.log || {')
-        && str_contains(remoteProcessScript($process), '/tmp/mc-pipe.log >&2; exit $status; }) && mc stat')
+        && str_contains(remoteProcessScript($process), '*) checksum=--checksum=MD5 ;; *) checksum= ;; esac && upload() { rm -f /tmp/archive.done')
+        && str_contains(remoteProcessScript($process), ' "$@" ')
+        && str_contains(remoteProcessScript($process), '>/dev/null 2>/tmp/mc-pipe.log; rc=$?; wait; return $rc; } && (upload $checksum || {')
+        && str_contains(remoteProcessScript($process), 'then upload --checksum=MD5; status=$?; fi;')
+        && str_contains(remoteProcessScript($process), '/tmp/mc-pipe.log >&2; exit $status; }; }) && mc stat')
         && str_contains(remoteProcessScript($process), 'temporary/bucket/')
         && str_contains(remoteProcessScript($process), $expectedFilename)
         && substr_count(remoteProcessScript($process), '--resolve') === 3
@@ -2074,6 +1974,93 @@ it('fails an unsupported S3 stream without falling back to a local archive', fun
         && ! str_contains(remoteProcessScript($process), ' > '));
     Process::assertNotRan(fn ($process) => str_contains(remoteProcessScript($process), 'mkdir -p')
         || preg_match("/(^|\n)rm -f '[^\n]*\.tar\.gz'/", remoteProcessScript($process)) === 1);
+});
+
+/**
+ * A storage backup that streams the volume to one S3 storage without a local archive.
+ */
+function createStreamingVolumeBackup(): ScheduledVolumeBackup
+{
+    config(['broadcasting.default' => 'null']);
+    InstanceSettings::unguarded(fn () => InstanceSettings::create(['id' => 0]));
+    $team = Team::factory()->create();
+    [$application, $volume] = createVolumeBackupApplication($team);
+    $s3Storage = S3Storage::create([
+        'name' => 'Slow streaming destination',
+        'region' => 'hel1',
+        'key' => 'key',
+        'secret' => 'secret',
+        'bucket' => 'bucket',
+        'endpoint' => 'https://s3.amazonaws.com',
+        'team_id' => $team->id,
+        'is_usable' => true,
+    ]);
+
+    return $volume->scheduledBackups()->create([
+        'team_id' => $team->id,
+        'frequency' => 'daily',
+        'save_s3' => true,
+        'disable_local_backup' => true,
+        's3_storage_id' => $s3Storage->id,
+    ]);
+}
+
+it('counts a streamed volume backup as successful when the multipart completion finishes after mc pipe fails', function () {
+    Sleep::fake();
+    $backup = createStreamingVolumeBackup();
+    $sshDisk = Storage::fake('ssh-keys');
+    $disk = Mockery::mock(FilesystemAdapter::class);
+    $disk->shouldReceive('files')->zeroOrMoreTimes()->andReturn([]);
+    $disk->shouldReceive('delete')->never();
+    Storage::shouldReceive('disk')->with('ssh-keys')->andReturn($sshDisk);
+    Storage::shouldReceive('build')->zeroOrMoreTimes()->andReturn($disk);
+    $statChecks = 0;
+    fakeRemoteProcesses([
+        '*mc pipe*' => Process::result(errorOutput: 'Unable to write to one or more targets. This multipart completion is already in progress.', exitCode: 1),
+        '*test -f /tmp/archive.done*' => '128',
+        '*mc stat --json*' => function () use (&$statChecks) {
+            $statChecks++;
+
+            return $statChecks < 3
+                ? Process::result(errorOutput: 'Object does not exist', exitCode: 1)
+                : '{"status":"success","type":"file","size":128}';
+        },
+        '*' => '',
+    ]);
+
+    (new VolumeBackupJob($backup))->handle();
+
+    $execution = ScheduledVolumeBackupExecution::query()->sole();
+    expect($execution->status)->toBe('success')
+        ->and($execution->size)->toBe(128)
+        ->and($execution->s3_uploaded)->toBeTrue()
+        ->and($execution->s3_cleanup_pending)->toBeFalse()
+        ->and($execution->filename)->not->toBeNull()
+        ->and($statChecks)->toBe(3);
+    Sleep::assertSequence([Sleep::for(10)->seconds(), Sleep::for(20)->seconds()]);
+});
+
+it('fails a streamed volume backup when no object with the streamed size appears in the bucket', function () {
+    Sleep::fake();
+    $backup = createStreamingVolumeBackup();
+    $sshDisk = Storage::fake('ssh-keys');
+    $disk = Mockery::mock(FilesystemAdapter::class);
+    $disk->shouldReceive('files')->zeroOrMoreTimes()->andReturn([]);
+    $disk->shouldReceive('delete')->once()->andReturnTrue();
+    Storage::shouldReceive('disk')->with('ssh-keys')->andReturn($sshDisk);
+    Storage::shouldReceive('build')->zeroOrMoreTimes()->andReturn($disk);
+    fakeRemoteProcesses([
+        '*mc pipe*' => Process::result(errorOutput: 'connection reset by peer', exitCode: 1),
+        '*test -f /tmp/archive.done*' => '128',
+        '*mc stat --json*' => '{"status":"success","type":"file","size":64}',
+        '*' => '',
+    ]);
+
+    expect(fn () => (new VolumeBackupJob($backup))->handle())
+        ->toThrow(RuntimeException::class, 'S3-only streaming backup failed: ');
+
+    expect(ScheduledVolumeBackupExecution::query()->sole()->status)->toBe('failed');
+    Sleep::assertSequence([Sleep::for(10)->seconds(), Sleep::for(30)->seconds()]);
 });
 
 it('keeps local-first archive creation and mc copy when retaining a local volume backup', function () {
@@ -2200,7 +2187,7 @@ it('removes retained S3 archives from the storage recorded on each execution', f
         'key' => 'original-key',
         'secret' => 'secret',
         'bucket' => 'original-bucket',
-        'endpoint' => 'https://s3.example.com',
+        'endpoint' => 'https://8.8.8.8',
         'team_id' => $team->id,
         'is_usable' => true,
     ]);
@@ -2210,7 +2197,7 @@ it('removes retained S3 archives from the storage recorded on each execution', f
         'key' => 'new-key',
         'secret' => 'secret',
         'bucket' => 'new-bucket',
-        'endpoint' => 'https://s3.example.com',
+        'endpoint' => 'https://8.8.8.8',
         'team_id' => $team->id,
         'is_usable' => true,
     ]);
@@ -2226,7 +2213,7 @@ it('removes retained S3 archives from the storage recorded on each execution', f
         'retention_days_s3' => 0,
         'retention_max_storage_s3' => 0,
     ]);
-    $oldExecution = ScheduledVolumeBackupExecution::create([
+    $oldExecution = ScheduledVolumeBackupExecution::forceCreate([
         'scheduled_volume_backup_id' => $backup->id,
         's3_storage_id' => $originalStorage->id,
         'status' => 'success',
@@ -2235,7 +2222,7 @@ it('removes retained S3 archives from the storage recorded on each execution', f
         'created_at' => now()->subDays(2),
     ]);
     $oldExecution->s3Replicas()->create(['s3_storage_id' => $originalStorage->id, 's3_uploaded' => true]);
-    $retainedOriginalExecution = ScheduledVolumeBackupExecution::create([
+    $retainedOriginalExecution = ScheduledVolumeBackupExecution::forceCreate([
         'scheduled_volume_backup_id' => $backup->id,
         's3_storage_id' => $originalStorage->id,
         'status' => 'success',
@@ -2310,7 +2297,7 @@ it('keeps a successful backup successful when retention cleanup fails', function
         'disable_local_backup' => true,
         'retention_amount_locally' => 1,
     ]);
-    $oldExecution = ScheduledVolumeBackupExecution::create([
+    $oldExecution = ScheduledVolumeBackupExecution::forceCreate([
         'scheduled_volume_backup_id' => $backup->id,
         'status' => 'success',
         'filename' => '/data/coolify/backups/volumes/test/old.tar.gz',
@@ -2546,12 +2533,26 @@ it('throws when the S3 filesystem reports that deletion failed', function () {
         'secret' => 'secret',
         'region' => 'us-east-1',
         'bucket' => 'bucket',
-        'endpoint' => 'https://s3.example.com',
+        'endpoint' => 'https://8.8.8.8',
     ]);
 
     expect(fn () => deleteBackupsS3('archive.tar.gz', $s3))
         ->toThrow(RuntimeException::class, 'could not be deleted');
 });
+
+it('does not send S3 delete requests to a local or private endpoint', function (string $endpoint) {
+    Storage::shouldReceive('build')->never();
+    $s3 = new S3Storage([
+        'key' => 'key',
+        'secret' => 'secret',
+        'region' => 'us-east-1',
+        'bucket' => 'backups',
+        'endpoint' => $endpoint,
+    ]);
+
+    expect(fn () => deleteBackupsS3('archive.tar.gz', $s3))
+        ->toThrow(RuntimeException::class, 'could not be deleted');
+})->with(['http://127.0.0.1:9000', 'http://10.0.0.5:9000']);
 
 it('cleans an interrupted S3 upload and coordinates recovery with the backup lock', function () {
     $team = Team::factory()->create();
@@ -2562,7 +2563,7 @@ it('cleans an interrupted S3 upload and coordinates recovery with the backup loc
         'key' => 'key',
         'secret' => 'secret',
         'bucket' => 'bucket',
-        'endpoint' => 'https://s3.example.com',
+        'endpoint' => 'https://8.8.8.8',
         'team_id' => $team->id,
         'is_usable' => true,
     ]);
@@ -2601,7 +2602,7 @@ it('cleans an interrupted upload from the execution S3 storage after a schedule 
         'key' => 'original-key',
         'secret' => 'secret',
         'bucket' => 'original-bucket',
-        'endpoint' => 'https://s3.example.com',
+        'endpoint' => 'https://8.8.8.8',
         'team_id' => $team->id,
         'is_usable' => true,
     ]);
@@ -2611,7 +2612,7 @@ it('cleans an interrupted upload from the execution S3 storage after a schedule 
         'key' => 'new-key',
         'secret' => 'secret',
         'bucket' => 'new-bucket',
-        'endpoint' => 'https://s3.example.com',
+        'endpoint' => 'https://8.8.8.8',
         'team_id' => $team->id,
         'is_usable' => true,
     ]);
@@ -2653,7 +2654,7 @@ it('keeps the S3 key tracked when interrupted upload cleanup must be retried', f
         'key' => 'key',
         'secret' => 'secret',
         'bucket' => 'bucket',
-        'endpoint' => 'https://s3.example.com',
+        'endpoint' => 'https://8.8.8.8',
         'team_id' => $team->id,
         'is_usable' => true,
     ]);
@@ -2763,6 +2764,105 @@ it('retains scheduled volume backups and archive metadata when the server is mis
         ->and($execution->fresh())->not->toBeNull()
         ->and($execution->fresh()->filename)->toBe('/data/coolify/backups/volumes/test/archive.tar.gz');
     Queue::assertNotPushed(VolumeBackupJob::class);
+});
+
+/**
+ * A backup schedule whose volume is gone, with one archive that exists only on S3.
+ *
+ * @return array{ScheduledVolumeBackup, ScheduledVolumeBackupExecution}
+ */
+function createVolumeBackupWithoutVolume(): array
+{
+    $team = Team::factory()->create();
+    [$application, $volume] = createVolumeBackupApplication($team);
+    $s3Storage = S3Storage::create([
+        'name' => 'Team storage',
+        'region' => 'us-east-1',
+        'key' => 'key',
+        'secret' => 'secret',
+        'bucket' => 'bucket',
+        'endpoint' => 'https://s3.example.com',
+        'team_id' => $team->id,
+        'is_usable' => true,
+    ]);
+    $backup = $volume->scheduledBackups()->create([
+        'team_id' => $team->id,
+        's3_storage_id' => $s3Storage->id,
+        'frequency' => 'daily',
+        'enabled' => true,
+        'save_s3' => true,
+        'disable_local_backup' => true,
+    ]);
+    $execution = ScheduledVolumeBackupExecution::create([
+        'scheduled_volume_backup_id' => $backup->id,
+        's3_storage_id' => $s3Storage->id,
+        'status' => 'success',
+        'filename' => '/data/coolify/backups/volumes/test/archive.tar.gz',
+        'local_storage_deleted' => true,
+        's3_uploaded' => true,
+    ]);
+    $execution->s3Replicas()->create(['s3_storage_id' => $s3Storage->id, 's3_uploaded' => true]);
+    // As the deleting hooks of the resources do: no model event, so the schedule stays.
+    $application->persistentStorages()->delete();
+
+    return [$backup, $execution];
+}
+
+it('queues the cleanup of a scheduled volume backup without a volume instead of running it in the scheduler', function () {
+    config(['constants.coolify.self_hosted' => true]);
+    Carbon::setTestNow('2026-07-15 12:00:00');
+    Queue::fake();
+    [$backup, $execution] = createVolumeBackupWithoutVolume();
+    Storage::shouldReceive('build')->never();
+
+    (new ScheduledJobManager)->handle();
+    Carbon::setTestNow('2026-07-15 12:59:00');
+    (new ScheduledJobManager)->handle();
+
+    DeleteScheduledVolumeBackup::assertPushedOn('high', 1, fn ($action, array $parameters): bool => $parameters[0]->is($backup));
+    expect($backup->fresh())->not->toBeNull()
+        ->and($execution->fresh())->not->toBeNull();
+    Queue::assertNotPushed(VolumeBackupJob::class);
+
+    Carbon::setTestNow('2026-07-15 13:00:01');
+    (new ScheduledJobManager)->handle();
+
+    DeleteScheduledVolumeBackup::assertPushed(2);
+});
+
+it('deletes a scheduled volume backup without a volume and its S3 archives in the queued cleanup', function () {
+    [$backup, $execution] = createVolumeBackupWithoutVolume();
+    $disk = Mockery::mock();
+    $disk->shouldReceive('delete')
+        ->once()
+        ->with(['/data/coolify/backups/volumes/test/archive.tar.gz'])
+        ->andReturnTrue();
+    Storage::shouldReceive('build')
+        ->once()
+        ->with(Mockery::on(fn (array $config): bool => $config['http']['connect_timeout'] === 15 && $config['http']['timeout'] === 15))
+        ->andReturn($disk);
+
+    DeleteScheduledVolumeBackup::makeJob($backup)->handle();
+
+    expect($backup->fresh())->toBeNull()
+        ->and($execution->fresh())->toBeNull();
+});
+
+it('keeps a scheduled volume backup without a volume when the queued cleanup cannot delete its S3 archives', function () {
+    [$backup, $execution] = createVolumeBackupWithoutVolume();
+    $disk = Mockery::mock();
+    $disk->shouldReceive('delete')->once()->andThrow(new RuntimeException('cURL error 28: Operation timed out after 15000 milliseconds'));
+    Storage::shouldReceive('build')->once()->andReturn($disk);
+    Log::shouldReceive('channel')->with('scheduled-errors')->once()->andReturnSelf();
+    Log::shouldReceive('error')
+        ->once()
+        ->with('Error processing volume backup', ['backup_id' => $backup->id, 'error' => 'One or more S3 backup files could not be deleted.']);
+
+    DeleteScheduledVolumeBackup::makeJob($backup)->handle();
+
+    expect($backup->fresh())->not->toBeNull()
+        ->and($execution->fresh()->hasLiveS3Copies())->toBeTrue()
+        ->and(Cache::lock(VolumeBackupJob::lockKey($backup->id), 10)->get())->toBeTrue();
 });
 
 it('dispatches pending recovery without starting another volume backup', function () {

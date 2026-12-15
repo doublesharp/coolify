@@ -15,6 +15,7 @@ use App\Models\Application;
 use App\Models\ApplicationPreview;
 use App\Models\ApplicationSetting;
 use App\Models\EnvironmentVariable;
+use App\Models\GiteaApp;
 use App\Models\GithubApp;
 use App\Models\LocalFileVolume;
 use App\Models\LocalPersistentVolume;
@@ -31,11 +32,14 @@ use App\Services\Dns\ResourceDnsRecords;
 use App\Services\DockerImageParser;
 use App\Support\DomainPortOverrides;
 use App\Support\ValidationPatterns;
+use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Validator;
+use Illuminate\Support\Str;
 use Illuminate\Validation\Rule;
 use OpenApi\Attributes as OA;
 use Spatie\Url\Url;
@@ -50,9 +54,12 @@ class ApplicationsController extends Controller
         'is_git_submodules_enabled',
         'is_git_lfs_enabled',
         'is_git_shallow_clone_enabled',
+        'is_auto_cancel_queued_deployments_enabled',
+        'is_auto_cancel_building_deployments_enabled',
         'disable_build_cache',
         'inject_build_args_to_dockerfile',
         'include_source_commit_in_build',
+        'include_network_hosts_in_build',
         'is_env_sorting_enabled',
         'redact_all_env_values_in_logs',
         'include_coolify_default_variables',
@@ -75,15 +82,19 @@ class ApplicationsController extends Controller
         'is_consistent_container_name_enabled',
         'custom_internal_name',
         'custom_container_name_prefix',
+        'is_image_scan_enabled',
     ];
 
     private const BOOLEAN_APPLICATION_SETTING_FIELDS = [
         'is_git_submodules_enabled',
         'is_git_lfs_enabled',
         'is_git_shallow_clone_enabled',
+        'is_auto_cancel_queued_deployments_enabled',
+        'is_auto_cancel_building_deployments_enabled',
         'disable_build_cache',
         'inject_build_args_to_dockerfile',
         'include_source_commit_in_build',
+        'include_network_hosts_in_build',
         'is_env_sorting_enabled',
         'redact_all_env_values_in_logs',
         'include_coolify_default_variables',
@@ -96,6 +107,7 @@ class ApplicationsController extends Controller
         'is_log_drain_enabled',
         'is_gpu_enabled',
         'is_consistent_container_name_enabled',
+        'is_image_scan_enabled',
     ];
 
     protected function findTaggableResource(string $uuid, int|string $teamId): mixed
@@ -110,7 +122,7 @@ class ApplicationsController extends Controller
 
     private function exposeFileStorageContentIfAllowed(LocalFileVolume|LocalPersistentVolume $storage): LocalFileVolume|LocalPersistentVolume
     {
-        if (request()->attributes->get('can_read_sensitive', false) === true) {
+        if (canReadResourceSecretsFromApi($storage->resource)) {
             $storage->makeVisible(['content']);
         }
 
@@ -125,7 +137,7 @@ class ApplicationsController extends Controller
             'resourceable_id',
             'resourceable_type',
         ]);
-        if (request()->attributes->get('can_read_sensitive', false) === true) {
+        if (canReadResourceSecretsFromApi($application)) {
             $application->makeVisible([
                 ...Application::COMMAND_AND_CONFIGURATION_ATTRIBUTES,
                 'custom_labels',
@@ -140,7 +152,9 @@ class ApplicationsController extends Controller
                 'value',
                 'real_value',
             ]);
-            $this->exposeNestedServerSecrets($application);
+            if (canReadServerSecretsFromApi()) {
+                $this->exposeNestedServerSecrets($application);
+            }
         } else {
             $application->makeHidden([
                 'private_key_id',
@@ -206,20 +220,34 @@ class ApplicationsController extends Controller
     /**
      * Container names honor custom_internal_name only with consistent container naming, so reject a name sent while the request turns it off.
      */
-    private function customInternalNameValidationResponse(array $settings): ?JsonResponse
+    private function customInternalNameValidationResponse(array $settings, Server $server, ?Application $application = null): ?JsonResponse
     {
-        if (! filled($settings['custom_internal_name'] ?? null) || ($settings['is_consistent_container_name_enabled'] ?? true)) {
+        $name = $settings['custom_internal_name'] ?? null;
+        if (! filled($name)) {
             return null;
         }
+        if (! ($settings['is_consistent_container_name_enabled'] ?? true)) {
+            return response()->json([
+                'message' => 'Validation failed.',
+                'errors' => ['custom_internal_name' => ['Set is_consistent_container_name_enabled to true to use custom_internal_name. Coolify ignores the custom internal name while consistent container naming is turned off.']],
+            ], 422);
+        }
+        // A deployment removes the container with this name, so it must be free on the server.
+        if (is_string($name) && $name !== $application?->settings->custom_internal_name && ApplicationSetting::isContainerNamePrefixInUse($name, $server, $application?->id)) {
+            return response()->json([
+                'message' => 'Validation failed.',
+                'errors' => ['custom_internal_name' => ['This custom container name is already in use by another application on this server.']],
+            ], 422);
+        }
 
-        return response()->json([
-            'message' => 'Validation failed.',
-            'errors' => ['custom_internal_name' => ['Set is_consistent_container_name_enabled to true to use custom_internal_name. Coolify ignores the custom internal name while consistent container naming is turned off.']],
-        ], 422);
+        return null;
     }
 
     private function sharedImageNameValidationResponse(Application $application): ?JsonResponse
     {
+        if ($application->applicationUsingSameImageOutsideAccess(auth()->user())) {
+            return response()->json(['message' => $application->imageOutsideAccessMessage()], 403);
+        }
         $otherApplication = $application->otherApplicationBuildingSameImage();
         if (! $otherApplication) {
             return null;
@@ -262,7 +290,7 @@ class ApplicationsController extends Controller
 
     /**
      * Expose sensitive fields on eager-loaded nested Server + ServerSetting
-     * relations for callers with the `read:sensitive` or `root` token ability.
+     * relations for tokens that can read server secrets (`canReadServerSecretsFromApi()`).
      * Models hide these by default via $hidden; this re-exposes them per-request.
      */
     private function exposeNestedServerSecrets($model): void
@@ -340,7 +368,7 @@ class ApplicationsController extends Controller
         }
 
         $tagName = $request->query('tag');
-        $applicationRelations = $request->attributes->get('can_read_sensitive', false) === true
+        $applicationRelations = canReadServerSecretsFromApi()
             ? ['destination.server.settings']
             : [];
 
@@ -464,9 +492,12 @@ class ApplicationsController extends Controller
                             'is_git_submodules_enabled' => ['type' => 'boolean', 'description' => 'Clone Git submodules.'],
                             'is_git_lfs_enabled' => ['type' => 'boolean', 'description' => 'Enable Git LFS.'],
                             'is_git_shallow_clone_enabled' => ['type' => 'boolean', 'description' => 'Use a shallow Git clone.'],
+                            'is_auto_cancel_queued_deployments_enabled' => ['type' => 'boolean', 'description' => 'Cancel older queued webhook deployments when a newer push arrives. Default: true.'],
+                            'is_auto_cancel_building_deployments_enabled' => ['type' => 'boolean', 'description' => 'Also stop an older webhook deployment that is still building when a newer push arrives. A deployment that already started to replace containers always finishes. This also cancels queued webhook deployments. Default: false.'],
                             'disable_build_cache' => ['type' => 'boolean', 'description' => 'Disable the build cache.'],
                             'inject_build_args_to_dockerfile' => ['type' => 'boolean', 'description' => 'Inject build arguments into the Dockerfile build.'],
                             'include_source_commit_in_build' => ['type' => 'boolean', 'description' => 'Include the source commit in the build.'],
+                            'include_network_hosts_in_build' => ['type' => 'boolean', 'description' => 'Add the containers of the destination network as build hosts.'],
                             'is_env_sorting_enabled' => ['type' => 'boolean', 'description' => 'Sort environment variables.'],
                             'redact_all_env_values_in_logs' => ['type' => 'boolean', 'description' => 'Redact all environment variable values in logs. When false, only locked (shown once) values are redacted. Requires team admin permissions.'],
                             'include_coolify_default_variables' => ['type' => 'boolean', 'default' => true, 'description' => 'Add the predefined COOLIFY_* variables (COOLIFY_URL, COOLIFY_FQDN, ...) to the environment. Requires team admin permissions. Redeploy to apply it.'],
@@ -482,11 +513,12 @@ class ApplicationsController extends Controller
                             'is_raw_compose_deployment_enabled' => ['type' => 'boolean', 'description' => 'Deploy the raw Docker Compose definition.'],
                             'is_log_drain_enabled' => ['type' => 'boolean', 'description' => 'Enable log drain for the application.'],
                             'is_gpu_enabled' => ['type' => 'boolean', 'description' => 'Enable GPU support.'],
-                            'gpu_driver' => ['type' => 'string', 'nullable' => true, 'description' => 'GPU driver name.'],
+                            'gpu_driver' => ['type' => 'string', 'description' => 'GPU driver name.'],
                             'gpu_count' => ['type' => 'string', 'nullable' => true, 'description' => 'Number of GPUs to allocate.'],
                             'gpu_device_ids' => ['type' => 'string', 'nullable' => true, 'description' => 'Comma-separated GPU device IDs.'],
                             'gpu_options' => ['type' => 'string', 'nullable' => true, 'description' => 'Additional GPU options.'],
                             'is_consistent_container_name_enabled' => ['type' => 'boolean', 'description' => 'Use a consistent container name across deployments.'],
+                            'is_image_scan_enabled' => ['type' => 'boolean', 'description' => 'Scan the images of the application for vulnerabilities. Needs image scanning on the server. Default true.'],
                             'custom_internal_name' => ['type' => 'string', 'nullable' => true, 'description' => 'Custom internal container name. Turns is_consistent_container_name_enabled on when that field is not sent; sending it as false together with a name returns 422.'],
                             'custom_container_name_prefix' => ['type' => 'string', 'nullable' => true, 'description' => 'Prefix for generated container names (prefix-20260908T141530). Slugified and unique across the instance.'],
                             'preview_url_template' => ['type' => 'string', 'description' => 'Preview URL template.'],
@@ -674,9 +706,12 @@ class ApplicationsController extends Controller
                             'is_git_submodules_enabled' => ['type' => 'boolean', 'description' => 'Clone Git submodules.'],
                             'is_git_lfs_enabled' => ['type' => 'boolean', 'description' => 'Enable Git LFS.'],
                             'is_git_shallow_clone_enabled' => ['type' => 'boolean', 'description' => 'Use a shallow Git clone.'],
+                            'is_auto_cancel_queued_deployments_enabled' => ['type' => 'boolean', 'description' => 'Cancel older queued webhook deployments when a newer push arrives. Default: true.'],
+                            'is_auto_cancel_building_deployments_enabled' => ['type' => 'boolean', 'description' => 'Also stop an older webhook deployment that is still building when a newer push arrives. A deployment that already started to replace containers always finishes. This also cancels queued webhook deployments. Default: false.'],
                             'disable_build_cache' => ['type' => 'boolean', 'description' => 'Disable the build cache.'],
                             'inject_build_args_to_dockerfile' => ['type' => 'boolean', 'description' => 'Inject build arguments into the Dockerfile build.'],
                             'include_source_commit_in_build' => ['type' => 'boolean', 'description' => 'Include the source commit in the build.'],
+                            'include_network_hosts_in_build' => ['type' => 'boolean', 'description' => 'Add the containers of the destination network as build hosts.'],
                             'is_env_sorting_enabled' => ['type' => 'boolean', 'description' => 'Sort environment variables.'],
                             'redact_all_env_values_in_logs' => ['type' => 'boolean', 'description' => 'Redact all environment variable values in logs. When false, only locked (shown once) values are redacted. Requires team admin permissions.'],
                             'include_coolify_default_variables' => ['type' => 'boolean', 'default' => true, 'description' => 'Add the predefined COOLIFY_* variables (COOLIFY_URL, COOLIFY_FQDN, ...) to the environment. Requires team admin permissions. Redeploy to apply it.'],
@@ -692,11 +727,230 @@ class ApplicationsController extends Controller
                             'is_raw_compose_deployment_enabled' => ['type' => 'boolean', 'description' => 'Deploy the raw Docker Compose definition.'],
                             'is_log_drain_enabled' => ['type' => 'boolean', 'description' => 'Enable log drain for the application.'],
                             'is_gpu_enabled' => ['type' => 'boolean', 'description' => 'Enable GPU support.'],
-                            'gpu_driver' => ['type' => 'string', 'nullable' => true, 'description' => 'GPU driver name.'],
+                            'gpu_driver' => ['type' => 'string', 'description' => 'GPU driver name.'],
                             'gpu_count' => ['type' => 'string', 'nullable' => true, 'description' => 'Number of GPUs to allocate.'],
                             'gpu_device_ids' => ['type' => 'string', 'nullable' => true, 'description' => 'Comma-separated GPU device IDs.'],
                             'gpu_options' => ['type' => 'string', 'nullable' => true, 'description' => 'Additional GPU options.'],
                             'is_consistent_container_name_enabled' => ['type' => 'boolean', 'description' => 'Use a consistent container name across deployments.'],
+                            'is_image_scan_enabled' => ['type' => 'boolean', 'description' => 'Scan the images of the application for vulnerabilities. Needs image scanning on the server. Default true.'],
+                            'custom_internal_name' => ['type' => 'string', 'nullable' => true, 'description' => 'Custom internal container name. Turns is_consistent_container_name_enabled on when that field is not sent; sending it as false together with a name returns 422.'],
+                            'custom_container_name_prefix' => ['type' => 'string', 'nullable' => true, 'description' => 'Prefix for generated container names (prefix-20260908T141530). Slugified and unique across the instance.'],
+                            'preview_url_template' => ['type' => 'string', 'description' => 'Preview URL template.'],
+                            'max_restart_count' => ['type' => 'integer', 'minimum' => 0, 'description' => 'Maximum container restart count before stopping.'],
+                            'is_http_basic_auth_enabled' => ['type' => 'boolean', 'description' => 'HTTP Basic Authentication enabled.'],
+                            'http_basic_auth_username' => ['type' => 'string', 'nullable' => true, 'description' => 'Username for HTTP Basic Authentication'],
+                            'http_basic_auth_password' => ['type' => 'string', 'nullable' => true, 'description' => 'Password for HTTP Basic Authentication'],
+                            'http_basic_auth_hash_algorithm' => ['type' => 'string', 'enum' => ['bcrypt', 'argon2id'], 'default' => 'bcrypt', 'description' => 'Hash algorithm for the HTTP Basic Authentication password. Argon2id needs the Caddy proxy, version 2.11 or newer.'],
+                            'http_basic_auth_bcrypt_cost' => ['type' => 'integer', 'minimum' => 4, 'maximum' => 14, 'default' => 10, 'description' => 'Bcrypt cost for the HTTP Basic Authentication password.'],
+                            'http_basic_auth_argon2id_memory_cost' => ['type' => 'integer', 'minimum' => 8192, 'maximum' => 262144, 'default' => 65536, 'description' => 'Argon2id memory cost in KiB for the HTTP Basic Authentication password.'],
+                            'http_basic_auth_argon2id_time_cost' => ['type' => 'integer', 'minimum' => 1, 'maximum' => 12, 'default' => 4, 'description' => 'Argon2id time cost (iterations) for the HTTP Basic Authentication password.'],
+                            'connect_to_docker_network' => ['type' => 'boolean', 'description' => 'The flag to connect the service to the predefined Docker network.'],
+                            'force_domain_override' => ['type' => 'boolean', 'description' => 'Force domain usage even if conflicts are detected. Default is false.'],
+                            'autogenerate_domain' => ['type' => 'boolean', 'default' => true, 'description' => 'If true and domains is empty, auto-generate a domain using the server\'s wildcard domain or sslip.io fallback. Ignored for the dockercompose build pack, which uses docker_compose_domains. Default: true.'],
+                            'is_container_label_escape_enabled' => ['type' => 'boolean', 'default' => true, 'description' => 'Escape special characters in labels. By default, $ (and other chars) is escaped. So if you write $ in the labels, it will be saved as $$. If you want to use env variables inside the labels, turn this off.'],
+                            'tags' => ['type' => 'array', 'items' => new OA\Items(type: 'string'), 'description' => 'Tags to assign to the application.'],
+                            'is_preserve_repository_enabled' => ['type' => 'boolean', 'default' => false, 'description' => 'Preserve repository during deployment.'],
+                        ],
+                    )
+                ),
+            ]
+        ),
+        responses: [
+            new OA\Response(
+                response: 201,
+                description: 'Application created successfully.',
+                content: new OA\MediaType(
+                    mediaType: 'application/json',
+                    schema: new OA\Schema(
+                        type: 'object',
+                        properties: [
+                            'uuid' => ['type' => 'string'],
+                        ]
+                    )
+                )
+            ),
+            new OA\Response(
+                response: 401,
+                ref: '#/components/responses/401',
+            ),
+            new OA\Response(
+                response: 403,
+                description: 'The token needs the deploy ability to set a manual webhook secret.',
+            ),
+            new OA\Response(
+                response: 400,
+                ref: '#/components/responses/400',
+            ),
+            new OA\Response(
+                response: 429,
+                description: 'GitHub API rate limit exceeded. The message tells when to try again.',
+            ),
+            new OA\Response(
+                response: 409,
+                description: 'Domain conflicts detected.',
+                content: [
+                    new OA\MediaType(
+                        mediaType: 'application/json',
+                        schema: new OA\Schema(
+                            type: 'object',
+                            properties: [
+                                'message' => ['type' => 'string', 'example' => 'Domain conflicts detected. Use force_domain_override=true to proceed.'],
+                                'warning' => ['type' => 'string', 'example' => 'Using the same domain for multiple resources can cause routing conflicts and unpredictable behavior.'],
+                                'conflicts' => [
+                                    'type' => 'array',
+                                    'items' => new OA\Schema(
+                                        type: 'object',
+                                        properties: [
+                                            'domain' => ['type' => 'string', 'example' => 'example.com'],
+                                            'resource_name' => ['type' => 'string', 'example' => 'My Application'],
+                                            'resource_uuid' => ['type' => 'string', 'nullable' => true, 'example' => 'abc123-def456'],
+                                            'resource_type' => ['type' => 'string', 'enum' => ['application', 'service', 'instance'], 'example' => 'application'],
+                                            'message' => ['type' => 'string', 'example' => 'Domain example.com is already in use by application \'My Application\''],
+                                        ]
+                                    ),
+                                ],
+                            ]
+                        )
+                    ),
+                ]
+            ),
+        ]
+    )]
+    public function create_private_gh_app_application(Request $request)
+    {
+        return $this->create_application($request, 'private-gh-app');
+    }
+
+    #[OA\Post(
+        summary: 'Create (Private - Gitea App)',
+        description: 'Create new application based on a private repository through a Gitea App.',
+        path: '/applications/private-gitea-app',
+        operationId: 'create-private-gitea-app-application',
+        security: [
+            ['bearerAuth' => []],
+        ],
+        tags: ['Applications'],
+        requestBody: new OA\RequestBody(
+            description: 'Application object that needs to be created.',
+            required: true,
+            content: [
+                new OA\MediaType(
+                    mediaType: 'application/json',
+                    schema: new OA\Schema(
+                        type: 'object',
+                        required: ['project_uuid', 'server_uuid', 'gitea_app_uuid', 'git_repository', 'git_branch', 'build_pack'],
+                        properties: [
+                            'project_uuid' => ['type' => 'string', 'description' => 'The project UUID.'],
+                            'server_uuid' => ['type' => 'string', 'description' => 'The server UUID.'],
+                            'environment_name' => ['type' => 'string', 'description' => 'The environment name. You need to provide at least one of environment_name or environment_uuid.'],
+                            'environment_uuid' => ['type' => 'string', 'description' => 'The environment UUID. You need to provide at least one of environment_name or environment_uuid.'],
+                            'gitea_app_uuid' => ['type' => 'string', 'description' => 'The Gitea App UUID. The source must be connected.'],
+                            'git_repository' => ['type' => 'string', 'description' => 'The repository as owner/name, or its URL on the Gitea instance.'],
+                            'git_branch' => ['type' => 'string', 'description' => 'The git branch.'],
+                            'ports_exposes' => ['type' => 'string', 'description' => 'The ports to expose.'],
+                            'destination_uuid' => ['type' => 'string', 'description' => 'The destination UUID.'],
+                            'build_pack' => ['type' => 'string', 'enum' => ['nixpacks', 'railpack', 'static', 'dockerfile', 'dockercompose'], 'description' => 'The build pack type.'],
+                            'name' => ['type' => 'string', 'description' => 'The application name.'],
+                            'description' => ['type' => 'string', 'description' => 'The application description.'],
+                            'domains' => ['type' => 'string', 'description' => 'The application URLs in a comma-separated list.'],
+                            'noindex_domains' => ['type' => 'array', 'items' => ['type' => 'string'], 'description' => 'The subset of the application domains served with an X-Robots-Tag: noindex, nofollow response header, keeping them out of search engines. Entries that are not among the application domains are ignored.'],
+                            'git_commit_sha' => ['type' => 'string', 'description' => 'The git commit SHA.'],
+                            'docker_registry_image_name' => ['type' => 'string', 'description' => 'The docker registry image name.'],
+                            'docker_registry_image_tag' => ['type' => 'string', 'description' => 'The docker registry image tag.'],
+                            'is_static' => ['type' => 'boolean', 'description' => 'The flag to indicate if the application is static.'],
+                            'is_spa' => ['type' => 'boolean', 'description' => 'The flag to indicate if the application is a single-page application (SPA). Only relevant when is_static is true.'],
+                            'is_auto_deploy_enabled' => ['type' => 'boolean', 'description' => 'The flag to indicate if auto-deploy is enabled on git push. Defaults to true.'],
+                            'is_force_https_enabled' => ['type' => 'boolean', 'description' => 'The flag to indicate if HTTPS is forced. Defaults to true.'],
+                            'is_preview_deployments_enabled' => ['type' => 'boolean', 'description' => 'Enable preview deployments for pull requests.'],
+                            'static_image' => ['type' => 'string', 'enum' => ['nginx:alpine'], 'description' => 'The static image.'],
+                            'install_command' => ['type' => 'string', 'description' => 'The install command.'],
+                            'build_command' => ['type' => 'string', 'description' => 'The build command.'],
+                            'start_command' => ['type' => 'string', 'description' => 'The start command.'],
+                            'ports_mappings' => ['type' => 'string', 'description' => 'The ports mappings.'],
+                            'base_directory' => ['type' => 'string', 'description' => 'The base directory for all commands.'],
+                            'publish_directory' => ['type' => 'string', 'description' => 'The publish directory.'],
+                            'health_check_enabled' => ['type' => 'boolean', 'description' => 'Health check enabled.'],
+                            'health_check_path' => ['type' => 'string', 'description' => 'Health check path.'],
+                            'health_check_port' => ['type' => 'string', 'nullable' => true, 'description' => 'Health check port.'],
+                            'health_check_host' => ['type' => 'string', 'nullable' => true, 'description' => 'Health check host.'],
+                            'health_check_method' => ['type' => 'string', 'description' => 'Health check method.'],
+                            'health_check_return_code' => ['type' => 'integer', 'description' => 'Health check return code.'],
+                            'health_check_scheme' => ['type' => 'string', 'description' => 'Health check scheme.'],
+                            'health_check_response_text' => ['type' => 'string', 'nullable' => true, 'description' => 'Health check response text.'],
+                            'health_check_interval' => ['type' => 'integer', 'description' => 'Health check interval in seconds.'],
+                            'health_check_timeout' => ['type' => 'integer', 'description' => 'Health check timeout in seconds.'],
+                            'health_check_retries' => ['type' => 'integer', 'description' => 'Health check retries count.'],
+                            'health_check_start_period' => ['type' => 'integer', 'description' => 'Health check start period in seconds.'],
+                            'limits_memory' => ['type' => 'string', 'description' => 'Memory limit.'],
+                            'limits_memory_swap' => ['type' => 'string', 'description' => 'Memory swap limit.'],
+                            'limits_memory_swappiness' => ['type' => 'integer', 'description' => 'Memory swappiness.'],
+                            'limits_memory_reservation' => ['type' => 'string', 'description' => 'Memory reservation.'],
+                            'limits_cpus' => ['type' => 'string', 'description' => 'CPU limit.'],
+                            'limits_cpuset' => ['type' => 'string', 'nullable' => true, 'description' => 'CPU set.'],
+                            'limits_cpu_shares' => ['type' => 'integer', 'description' => 'CPU shares.'],
+                            'custom_labels' => ['type' => 'string', 'description' => 'Custom labels.'],
+                            'custom_docker_run_options' => ['type' => 'string', 'description' => 'Custom docker run options.'],
+                            'post_deployment_command' => ['type' => 'string', 'description' => 'Post deployment command.'],
+                            'post_deployment_command_container' => ['type' => 'string', 'description' => 'Post deployment command container.'],
+                            'pre_deployment_command' => ['type' => 'string', 'description' => 'Pre deployment command.'],
+                            'pre_deployment_command_container' => ['type' => 'string', 'description' => 'Pre deployment command container.'],
+                            'manual_webhook_secret_github' => ['type' => 'string', 'description' => 'Manual webhook secret for Github. Needs the deploy ability.'],
+                            'manual_webhook_secret_gitlab' => ['type' => 'string', 'description' => 'Manual webhook secret for Gitlab. Needs the deploy ability.'],
+                            'manual_webhook_secret_bitbucket' => ['type' => 'string', 'description' => 'Manual webhook secret for Bitbucket. Needs the deploy ability.'],
+                            'manual_webhook_secret_gitea' => ['type' => 'string', 'description' => 'Manual webhook secret for Gitea. Needs the deploy ability.'],
+                            'redirect' => ['type' => 'string', 'nullable' => true, 'description' => 'How to set redirect with Traefik / Caddy. www<->non-www.', 'enum' => ['www', 'non-www', 'both']],
+                            'instant_deploy' => ['type' => 'boolean', 'description' => 'The flag to indicate if the application should be deployed instantly.'],
+                            'dockerfile' => ['type' => 'string', 'description' => 'The Dockerfile content.'],
+                            'dockerfile_location' => ['type' => 'string', 'description' => 'The Dockerfile location in the repository'],
+                            'dockerfile_target_build' => ['type' => 'string', 'nullable' => true, 'description' => 'The Docker build target (stage) in the Dockerfile.'],
+                            'docker_compose_location' => ['type' => 'string', 'description' => 'The Docker Compose location.'],
+                            'docker_compose_custom_start_command' => ['type' => 'string', 'description' => 'The Docker Compose custom start command.'],
+                            'docker_compose_custom_build_command' => ['type' => 'string', 'description' => 'The Docker Compose custom build command.'],
+                            'docker_compose_domains' => [
+                                'type' => 'array',
+                                'description' => 'Array of URLs to be applied to containers of a dockercompose application.',
+                                'items' => new OA\Schema(
+                                    type: 'object',
+                                    properties: [
+                                        'name' => ['type' => 'string', 'description' => 'The service name as defined in docker-compose.'],
+                                        'domain' => ['type' => 'string', 'description' => 'Comma-separated list of URLs (e.g. "https://app.coolify.io,https://app2.coolify.io")'],
+                                        'redirect' => ['type' => 'string', 'nullable' => true, 'description' => 'Per-service www/non-www redirect for this compose service.', 'enum' => ['www', 'non-www', 'both']],
+                                    ],
+                                ),
+                            ],
+                            'watch_paths' => ['type' => 'string', 'description' => 'Watch path patterns, one per line (newline-separated). Commas do not separate patterns.'],
+                            'use_build_server' => ['type' => 'boolean', 'nullable' => true, 'description' => 'Use build server.'],
+                            'use_build_secrets' => ['type' => 'boolean', 'default' => false, 'description' => 'Use Docker Build Secrets for build-time environment variables.'],
+                            'is_git_submodules_enabled' => ['type' => 'boolean', 'description' => 'Clone Git submodules.'],
+                            'is_git_lfs_enabled' => ['type' => 'boolean', 'description' => 'Enable Git LFS.'],
+                            'is_git_shallow_clone_enabled' => ['type' => 'boolean', 'description' => 'Use a shallow Git clone.'],
+                            'is_auto_cancel_queued_deployments_enabled' => ['type' => 'boolean', 'description' => 'Cancel older queued webhook deployments when a newer push arrives. Default: true.'],
+                            'is_auto_cancel_building_deployments_enabled' => ['type' => 'boolean', 'description' => 'Also stop an older webhook deployment that is still building when a newer push arrives. A deployment that already started to replace containers always finishes. This also cancels queued webhook deployments. Default: false.'],
+                            'disable_build_cache' => ['type' => 'boolean', 'description' => 'Disable the build cache.'],
+                            'inject_build_args_to_dockerfile' => ['type' => 'boolean', 'description' => 'Inject build arguments into the Dockerfile build.'],
+                            'include_source_commit_in_build' => ['type' => 'boolean', 'description' => 'Include the source commit in the build.'],
+                            'include_network_hosts_in_build' => ['type' => 'boolean', 'description' => 'Add the containers of the destination network as build hosts.'],
+                            'is_env_sorting_enabled' => ['type' => 'boolean', 'description' => 'Sort environment variables.'],
+                            'redact_all_env_values_in_logs' => ['type' => 'boolean', 'description' => 'Redact all environment variable values in logs. When false, only locked (shown once) values are redacted. Requires team admin permissions.'],
+                            'include_coolify_default_variables' => ['type' => 'boolean', 'default' => true, 'description' => 'Add the predefined COOLIFY_* variables (COOLIFY_URL, COOLIFY_FQDN, ...) to the environment. Requires team admin permissions. Redeploy to apply it.'],
+                            'is_pr_deployments_public_enabled' => ['type' => 'boolean', 'description' => 'Make pull request deployments public.'],
+                            'stop_grace_period' => ['type' => 'integer', 'nullable' => true, 'minimum' => 1, 'maximum' => 3600, 'description' => 'Container stop grace period in seconds.'],
+                            'rolling_update_drain_seconds' => ['type' => 'integer', 'minimum' => 0, 'maximum' => 300, 'description' => 'Seconds to wait after the new container is healthy before old containers stop during a rolling update. 0 turns the wait off. Default: 5.'],
+                            'docker_images_to_keep' => ['type' => 'integer', 'minimum' => 0, 'maximum' => 100, 'description' => 'Number of Docker images to retain.'],
+                            'is_gzip_enabled' => ['type' => 'boolean', 'description' => 'Enable gzip compression.'],
+                            'is_stripprefix_enabled' => ['type' => 'boolean', 'description' => 'Enable path prefix stripping.'],
+                            'is_permanent_redirect_enabled' => ['type' => 'boolean', 'description' => 'Use permanent redirects (301/308) instead of temporary (302/307) for the HTTP to HTTPS and www redirects. Defaults to false.'],
+                            'traefik_certificate_resolver' => ['type' => 'string', 'nullable' => true, 'description' => 'Traefik certificate resolver for this application. Null uses the server setting, "none" uses no resolver.'],
+                            'is_container_label_readonly_enabled' => ['type' => 'boolean', 'default' => true, 'description' => 'Let Coolify manage the container labels. True regenerates custom_labels from domains, redirect, and proxy settings. False keeps custom_labels as you set them: domains, redirect, and basic auth changes then do not change the labels.'],
+                            'is_raw_compose_deployment_enabled' => ['type' => 'boolean', 'description' => 'Deploy the raw Docker Compose definition.'],
+                            'is_log_drain_enabled' => ['type' => 'boolean', 'description' => 'Enable log drain for the application.'],
+                            'is_gpu_enabled' => ['type' => 'boolean', 'description' => 'Enable GPU support.'],
+                            'gpu_driver' => ['type' => 'string', 'description' => 'GPU driver name.'],
+                            'gpu_count' => ['type' => 'string', 'nullable' => true, 'description' => 'Number of GPUs to allocate.'],
+                            'gpu_device_ids' => ['type' => 'string', 'nullable' => true, 'description' => 'Comma-separated GPU device IDs.'],
+                            'gpu_options' => ['type' => 'string', 'nullable' => true, 'description' => 'Additional GPU options.'],
+                            'is_consistent_container_name_enabled' => ['type' => 'boolean', 'description' => 'Use a consistent container name across deployments.'],
+                            'is_image_scan_enabled' => ['type' => 'boolean', 'description' => 'Scan the images of the application for vulnerabilities. Needs image scanning on the server. Default true.'],
                             'custom_internal_name' => ['type' => 'string', 'nullable' => true, 'description' => 'Custom internal container name. Turns is_consistent_container_name_enabled on when that field is not sent; sending it as false together with a name returns 422.'],
                             'custom_container_name_prefix' => ['type' => 'string', 'nullable' => true, 'description' => 'Prefix for generated container names (prefix-20260908T141530). Slugified and unique across the instance.'],
                             'preview_url_template' => ['type' => 'string', 'description' => 'Preview URL template.'],
@@ -776,9 +1030,9 @@ class ApplicationsController extends Controller
             ),
         ]
     )]
-    public function create_private_gh_app_application(Request $request)
+    public function create_private_gitea_app_application(Request $request)
     {
-        return $this->create_application($request, 'private-gh-app');
+        return $this->create_application($request, 'private-gitea-app');
     }
 
     #[OA\Post(
@@ -884,9 +1138,12 @@ class ApplicationsController extends Controller
                             'is_git_submodules_enabled' => ['type' => 'boolean', 'description' => 'Clone Git submodules.'],
                             'is_git_lfs_enabled' => ['type' => 'boolean', 'description' => 'Enable Git LFS.'],
                             'is_git_shallow_clone_enabled' => ['type' => 'boolean', 'description' => 'Use a shallow Git clone.'],
+                            'is_auto_cancel_queued_deployments_enabled' => ['type' => 'boolean', 'description' => 'Cancel older queued webhook deployments when a newer push arrives. Default: true.'],
+                            'is_auto_cancel_building_deployments_enabled' => ['type' => 'boolean', 'description' => 'Also stop an older webhook deployment that is still building when a newer push arrives. A deployment that already started to replace containers always finishes. This also cancels queued webhook deployments. Default: false.'],
                             'disable_build_cache' => ['type' => 'boolean', 'description' => 'Disable the build cache.'],
                             'inject_build_args_to_dockerfile' => ['type' => 'boolean', 'description' => 'Inject build arguments into the Dockerfile build.'],
                             'include_source_commit_in_build' => ['type' => 'boolean', 'description' => 'Include the source commit in the build.'],
+                            'include_network_hosts_in_build' => ['type' => 'boolean', 'description' => 'Add the containers of the destination network as build hosts.'],
                             'is_env_sorting_enabled' => ['type' => 'boolean', 'description' => 'Sort environment variables.'],
                             'redact_all_env_values_in_logs' => ['type' => 'boolean', 'description' => 'Redact all environment variable values in logs. When false, only locked (shown once) values are redacted. Requires team admin permissions.'],
                             'include_coolify_default_variables' => ['type' => 'boolean', 'default' => true, 'description' => 'Add the predefined COOLIFY_* variables (COOLIFY_URL, COOLIFY_FQDN, ...) to the environment. Requires team admin permissions. Redeploy to apply it.'],
@@ -902,11 +1159,12 @@ class ApplicationsController extends Controller
                             'is_raw_compose_deployment_enabled' => ['type' => 'boolean', 'description' => 'Deploy the raw Docker Compose definition.'],
                             'is_log_drain_enabled' => ['type' => 'boolean', 'description' => 'Enable log drain for the application.'],
                             'is_gpu_enabled' => ['type' => 'boolean', 'description' => 'Enable GPU support.'],
-                            'gpu_driver' => ['type' => 'string', 'nullable' => true, 'description' => 'GPU driver name.'],
+                            'gpu_driver' => ['type' => 'string', 'description' => 'GPU driver name.'],
                             'gpu_count' => ['type' => 'string', 'nullable' => true, 'description' => 'Number of GPUs to allocate.'],
                             'gpu_device_ids' => ['type' => 'string', 'nullable' => true, 'description' => 'Comma-separated GPU device IDs.'],
                             'gpu_options' => ['type' => 'string', 'nullable' => true, 'description' => 'Additional GPU options.'],
                             'is_consistent_container_name_enabled' => ['type' => 'boolean', 'description' => 'Use a consistent container name across deployments.'],
+                            'is_image_scan_enabled' => ['type' => 'boolean', 'description' => 'Scan the images of the application for vulnerabilities. Needs image scanning on the server. Default true.'],
                             'custom_internal_name' => ['type' => 'string', 'nullable' => true, 'description' => 'Custom internal container name. Turns is_consistent_container_name_enabled on when that field is not sent; sending it as false together with a name returns 422.'],
                             'custom_container_name_prefix' => ['type' => 'string', 'nullable' => true, 'description' => 'Prefix for generated container names (prefix-20260908T141530). Slugified and unique across the instance.'],
                             'preview_url_template' => ['type' => 'string', 'description' => 'Preview URL template.'],
@@ -1064,9 +1322,12 @@ class ApplicationsController extends Controller
                             'is_git_submodules_enabled' => ['type' => 'boolean', 'description' => 'Clone Git submodules.'],
                             'is_git_lfs_enabled' => ['type' => 'boolean', 'description' => 'Enable Git LFS.'],
                             'is_git_shallow_clone_enabled' => ['type' => 'boolean', 'description' => 'Use a shallow Git clone.'],
+                            'is_auto_cancel_queued_deployments_enabled' => ['type' => 'boolean', 'description' => 'Cancel older queued webhook deployments when a newer push arrives. Default: true.'],
+                            'is_auto_cancel_building_deployments_enabled' => ['type' => 'boolean', 'description' => 'Also stop an older webhook deployment that is still building when a newer push arrives. A deployment that already started to replace containers always finishes. This also cancels queued webhook deployments. Default: false.'],
                             'disable_build_cache' => ['type' => 'boolean', 'description' => 'Disable the build cache.'],
                             'inject_build_args_to_dockerfile' => ['type' => 'boolean', 'description' => 'Inject build arguments into the Dockerfile build.'],
                             'include_source_commit_in_build' => ['type' => 'boolean', 'description' => 'Include the source commit in the build.'],
+                            'include_network_hosts_in_build' => ['type' => 'boolean', 'description' => 'Add the containers of the destination network as build hosts.'],
                             'is_env_sorting_enabled' => ['type' => 'boolean', 'description' => 'Sort environment variables.'],
                             'redact_all_env_values_in_logs' => ['type' => 'boolean', 'description' => 'Redact all environment variable values in logs. When false, only locked (shown once) values are redacted. Requires team admin permissions.'],
                             'include_coolify_default_variables' => ['type' => 'boolean', 'default' => true, 'description' => 'Add the predefined COOLIFY_* variables (COOLIFY_URL, COOLIFY_FQDN, ...) to the environment. Requires team admin permissions. Redeploy to apply it.'],
@@ -1082,11 +1343,12 @@ class ApplicationsController extends Controller
                             'is_raw_compose_deployment_enabled' => ['type' => 'boolean', 'description' => 'Deploy the raw Docker Compose definition.'],
                             'is_log_drain_enabled' => ['type' => 'boolean', 'description' => 'Enable log drain for the application.'],
                             'is_gpu_enabled' => ['type' => 'boolean', 'description' => 'Enable GPU support.'],
-                            'gpu_driver' => ['type' => 'string', 'nullable' => true, 'description' => 'GPU driver name.'],
+                            'gpu_driver' => ['type' => 'string', 'description' => 'GPU driver name.'],
                             'gpu_count' => ['type' => 'string', 'nullable' => true, 'description' => 'Number of GPUs to allocate.'],
                             'gpu_device_ids' => ['type' => 'string', 'nullable' => true, 'description' => 'Comma-separated GPU device IDs.'],
                             'gpu_options' => ['type' => 'string', 'nullable' => true, 'description' => 'Additional GPU options.'],
                             'is_consistent_container_name_enabled' => ['type' => 'boolean', 'description' => 'Use a consistent container name across deployments.'],
+                            'is_image_scan_enabled' => ['type' => 'boolean', 'description' => 'Scan the images of the application for vulnerabilities. Needs image scanning on the server. Default true.'],
                             'custom_internal_name' => ['type' => 'string', 'nullable' => true, 'description' => 'Custom internal container name. Turns is_consistent_container_name_enabled on when that field is not sent; sending it as false together with a name returns 422.'],
                             'custom_container_name_prefix' => ['type' => 'string', 'nullable' => true, 'description' => 'Prefix for generated container names (prefix-20260908T141530). Slugified and unique across the instance.'],
                             'preview_url_template' => ['type' => 'string', 'description' => 'Preview URL template.'],
@@ -1240,9 +1502,12 @@ class ApplicationsController extends Controller
                             'is_git_submodules_enabled' => ['type' => 'boolean', 'description' => 'Clone Git submodules.'],
                             'is_git_lfs_enabled' => ['type' => 'boolean', 'description' => 'Enable Git LFS.'],
                             'is_git_shallow_clone_enabled' => ['type' => 'boolean', 'description' => 'Use a shallow Git clone.'],
+                            'is_auto_cancel_queued_deployments_enabled' => ['type' => 'boolean', 'description' => 'Cancel older queued webhook deployments when a newer push arrives. Default: true.'],
+                            'is_auto_cancel_building_deployments_enabled' => ['type' => 'boolean', 'description' => 'Also stop an older webhook deployment that is still building when a newer push arrives. A deployment that already started to replace containers always finishes. This also cancels queued webhook deployments. Default: false.'],
                             'disable_build_cache' => ['type' => 'boolean', 'description' => 'Disable the build cache.'],
                             'inject_build_args_to_dockerfile' => ['type' => 'boolean', 'description' => 'Inject build arguments into the Dockerfile build.'],
                             'include_source_commit_in_build' => ['type' => 'boolean', 'description' => 'Include the source commit in the build.'],
+                            'include_network_hosts_in_build' => ['type' => 'boolean', 'description' => 'Add the containers of the destination network as build hosts.'],
                             'is_env_sorting_enabled' => ['type' => 'boolean', 'description' => 'Sort environment variables.'],
                             'redact_all_env_values_in_logs' => ['type' => 'boolean', 'description' => 'Redact all environment variable values in logs. When false, only locked (shown once) values are redacted. Requires team admin permissions.'],
                             'include_coolify_default_variables' => ['type' => 'boolean', 'default' => true, 'description' => 'Add the predefined COOLIFY_* variables (COOLIFY_URL, COOLIFY_FQDN, ...) to the environment. Requires team admin permissions. Redeploy to apply it.'],
@@ -1258,11 +1523,12 @@ class ApplicationsController extends Controller
                             'is_raw_compose_deployment_enabled' => ['type' => 'boolean', 'description' => 'Deploy the raw Docker Compose definition.'],
                             'is_log_drain_enabled' => ['type' => 'boolean', 'description' => 'Enable log drain for the application.'],
                             'is_gpu_enabled' => ['type' => 'boolean', 'description' => 'Enable GPU support.'],
-                            'gpu_driver' => ['type' => 'string', 'nullable' => true, 'description' => 'GPU driver name.'],
+                            'gpu_driver' => ['type' => 'string', 'description' => 'GPU driver name.'],
                             'gpu_count' => ['type' => 'string', 'nullable' => true, 'description' => 'Number of GPUs to allocate.'],
                             'gpu_device_ids' => ['type' => 'string', 'nullable' => true, 'description' => 'Comma-separated GPU device IDs.'],
                             'gpu_options' => ['type' => 'string', 'nullable' => true, 'description' => 'Additional GPU options.'],
                             'is_consistent_container_name_enabled' => ['type' => 'boolean', 'description' => 'Use a consistent container name across deployments.'],
+                            'is_image_scan_enabled' => ['type' => 'boolean', 'description' => 'Scan the images of the application for vulnerabilities. Needs image scanning on the server. Default true.'],
                             'custom_internal_name' => ['type' => 'string', 'nullable' => true, 'description' => 'Custom internal container name. Turns is_consistent_container_name_enabled on when that field is not sent; sending it as false together with a name returns 422.'],
                             'custom_container_name_prefix' => ['type' => 'string', 'nullable' => true, 'description' => 'Prefix for generated container names (prefix-20260908T141530). Slugified and unique across the instance.'],
                             'preview_url_template' => ['type' => 'string', 'description' => 'Preview URL template.'],
@@ -1364,11 +1630,11 @@ class ApplicationsController extends Controller
         if ($return instanceof JsonResponse) {
             return $return;
         }
-        $allowedFields = ['project_uuid', 'environment_name', 'environment_uuid', 'server_uuid', 'destination_uuid', 'type', 'name', 'description', 'is_static', 'is_spa', 'is_auto_deploy_enabled', 'is_force_https_enabled', 'is_preview_deployments_enabled', 'domains', 'noindex_domains', 'git_repository', 'git_branch', 'git_commit_sha', 'git_https_username', 'git_https_password', 'private_key_uuid', 'docker_registry_image_name', 'docker_registry_image_tag', 'build_pack', 'install_command', 'build_command', 'start_command', 'ports_exposes', 'ports_mappings', 'custom_network_aliases', 'base_directory', 'publish_directory', 'health_check_enabled', 'health_check_type', 'health_check_command', 'health_check_path', 'health_check_port', 'health_check_host', 'health_check_method', 'health_check_return_code', 'health_check_scheme', 'health_check_response_text', 'health_check_interval', 'health_check_timeout', 'health_check_retries', 'health_check_start_period', 'limits_memory', 'limits_memory_swap', 'limits_memory_swappiness', 'limits_memory_reservation', 'limits_cpus', 'limits_cpuset', 'limits_cpu_shares', 'custom_labels', 'custom_docker_run_options', 'post_deployment_command', 'post_deployment_command_container', 'pre_deployment_command', 'pre_deployment_command_container',  'manual_webhook_secret_github', 'manual_webhook_secret_gitlab', 'manual_webhook_secret_bitbucket', 'manual_webhook_secret_gitea', 'redirect', 'github_app_uuid', 'instant_deploy', 'dockerfile', 'dockerfile_location', 'dockerfile_target_build', 'docker_compose_location', 'docker_compose_raw', 'docker_compose_custom_start_command', 'docker_compose_custom_build_command', 'docker_compose_domains', 'watch_paths', 'use_build_server', 'use_build_secrets', 'static_image', 'custom_nginx_configuration', 'is_http_basic_auth_enabled', 'http_basic_auth_username', 'http_basic_auth_password', 'http_basic_auth_hash_algorithm', 'http_basic_auth_bcrypt_cost', 'http_basic_auth_argon2id_memory_cost', 'http_basic_auth_argon2id_time_cost', 'connect_to_docker_network', 'force_domain_override', 'autogenerate_domain', 'is_container_label_escape_enabled', 'tags', 'is_preserve_repository_enabled', 'preview_url_template', 'max_restart_count', ...self::APPLICATION_SETTING_FIELDS];
+        $allowedFields = ['project_uuid', 'environment_name', 'environment_uuid', 'server_uuid', 'destination_uuid', 'type', 'name', 'description', 'is_static', 'is_spa', 'is_auto_deploy_enabled', 'is_force_https_enabled', 'is_preview_deployments_enabled', 'domains', 'noindex_domains', 'git_repository', 'git_branch', 'git_commit_sha', 'git_https_username', 'git_https_password', 'private_key_uuid', 'docker_registry_image_name', 'docker_registry_image_tag', 'build_pack', 'install_command', 'build_command', 'start_command', 'ports_exposes', 'ports_mappings', 'custom_network_aliases', 'base_directory', 'publish_directory', 'health_check_enabled', 'health_check_type', 'health_check_command', 'health_check_path', 'health_check_port', 'health_check_host', 'health_check_method', 'health_check_return_code', 'health_check_scheme', 'health_check_response_text', 'health_check_interval', 'health_check_timeout', 'health_check_retries', 'health_check_start_period', 'limits_memory', 'limits_memory_swap', 'limits_memory_swappiness', 'limits_memory_reservation', 'limits_cpus', 'limits_cpuset', 'limits_cpu_shares', 'custom_labels', 'custom_docker_run_options', 'post_deployment_command', 'post_deployment_command_container', 'pre_deployment_command', 'pre_deployment_command_container',  'manual_webhook_secret_github', 'manual_webhook_secret_gitlab', 'manual_webhook_secret_bitbucket', 'manual_webhook_secret_gitea', 'redirect', 'github_app_uuid', 'gitea_app_uuid', 'instant_deploy', 'dockerfile', 'dockerfile_location', 'dockerfile_target_build', 'docker_compose_location', 'docker_compose_raw', 'docker_compose_custom_start_command', 'docker_compose_custom_build_command', 'docker_compose_domains', 'watch_paths', 'use_build_server', 'use_build_secrets', 'static_image', 'custom_nginx_configuration', 'is_http_basic_auth_enabled', 'http_basic_auth_username', 'http_basic_auth_password', 'http_basic_auth_hash_algorithm', 'http_basic_auth_bcrypt_cost', 'http_basic_auth_argon2id_memory_cost', 'http_basic_auth_argon2id_time_cost', 'connect_to_docker_network', 'force_domain_override', 'autogenerate_domain', 'is_container_label_escape_enabled', 'tags', 'is_preserve_repository_enabled', 'preview_url_template', 'max_restart_count', ...self::APPLICATION_SETTING_FIELDS];
 
         $validator = customApiValidator($request->all(), [
-            'name' => 'string|max:255',
-            'description' => 'string|nullable',
+            'name' => ValidationPatterns::nameRules(required: false, nullable: false),
+            'description' => ValidationPatterns::descriptionRules(),
             'project_uuid' => 'string|required',
             'environment_name' => 'string|nullable',
             'environment_uuid' => 'string|nullable',
@@ -1382,7 +1648,7 @@ class ApplicationsController extends Controller
             'autogenerate_domain' => 'boolean',
             'tags' => 'array|nullable',
             'tags.*' => 'string|min:2',
-        ]);
+        ], ValidationPatterns::combinedMessages());
 
         $extraFields = array_diff(array_keys($request->all()), $allowedFields);
         if ($validator->fails() || ! empty($extraFields)) {
@@ -1402,7 +1668,7 @@ class ApplicationsController extends Controller
         if ($type !== 'public' && $request->hasAny(['git_https_username', 'git_https_password'])) {
             return response()->json([
                 'message' => 'Validation failed.',
-                'errors' => ['git_https_password' => 'HTTPS credentials can only be used with a public or custom Git host repository (POST /applications/public).'],
+                'errors' => ['git_https_password' => ['HTTPS credentials can only be used with a public or custom Git host repository (POST /applications/public).']],
             ], 422);
         }
 
@@ -1416,7 +1682,7 @@ class ApplicationsController extends Controller
                 return response()->json([
                     'message' => 'Validation failed.',
                     'errors' => [
-                        'docker_compose_raw' => $e->getMessage(),
+                        'docker_compose_raw' => [$e->getMessage()],
                     ],
                 ], 422);
             }
@@ -1444,7 +1710,6 @@ class ApplicationsController extends Controller
         $autogenerateDomain = $request->boolean('autogenerate_domain', true) && $request->build_pack !== 'dockercompose';
         $forceDomainOverride = $request->boolean('force_domain_override');
         $instantDeploy = $request->instant_deploy;
-        $githubAppUuid = $request->github_app_uuid;
         $useBuildServer = $request->use_build_server;
         $useBuildSecrets = $request->use_build_secrets;
         $isStatic = $request->is_static;
@@ -1458,14 +1723,14 @@ class ApplicationsController extends Controller
         $isPreserveRepositoryEnabled = $request->boolean('is_preserve_repository_enabled', false);
         $applicationSettings = $this->applicationSettingsFromRequest($request);
 
-        $requestedBuildPack = in_array($type, ['public', 'private-gh-app', 'private-deploy-key'], true)
+        $requestedBuildPack = in_array($type, ['public', 'private-gh-app', 'private-gitea-app', 'private-deploy-key'], true)
             ? $request->input('build_pack')
             : $type;
         if (($applicationSettings['is_raw_compose_deployment_enabled'] ?? false) && $requestedBuildPack !== 'dockercompose') {
             return response()->json([
                 'message' => 'Validation failed.',
                 'errors' => [
-                    'is_raw_compose_deployment_enabled' => 'Raw compose deployment can only be enabled for Docker Compose applications.',
+                    'is_raw_compose_deployment_enabled' => ['Raw compose deployment can only be enabled for Docker Compose applications.'],
                 ],
             ], 422);
         }
@@ -1475,7 +1740,7 @@ class ApplicationsController extends Controller
                 return response()->json([
                     'message' => 'Validation failed.',
                     'errors' => [
-                        'custom_nginx_configuration' => 'The custom_nginx_configuration should be base64 encoded.',
+                        'custom_nginx_configuration' => ['The custom_nginx_configuration should be base64 encoded.'],
                     ],
                 ], 422);
             }
@@ -1484,7 +1749,7 @@ class ApplicationsController extends Controller
                 return response()->json([
                     'message' => 'Validation failed.',
                     'errors' => [
-                        'custom_nginx_configuration' => 'The custom_nginx_configuration should be base64 encoded.',
+                        'custom_nginx_configuration' => ['The custom_nginx_configuration should be base64 encoded.'],
                     ],
                 ], 422);
             }
@@ -1509,6 +1774,10 @@ class ApplicationsController extends Controller
         if (! $server) {
             return response()->json(['message' => 'Server not found.'], 404);
         }
+        $this->authorize('placeResource', $server);
+        if ($request->boolean('use_build_server')) {
+            $this->authorize('useBuildServers', $environment);
+        }
         if (! $server->canHostResources()) {
             return response()->json([
                 'message' => 'Validation failed.',
@@ -1529,7 +1798,7 @@ class ApplicationsController extends Controller
                 return response()->json([
                     'message' => 'Validation failed.',
                     'errors' => [
-                        'destination_uuid' => 'Provided destination_uuid does not belong to the specified server.',
+                        'destination_uuid' => ['Provided destination_uuid does not belong to the specified server.'],
                     ],
                 ], 422);
             }
@@ -1537,7 +1806,7 @@ class ApplicationsController extends Controller
         if ($prefixValidation = $this->containerNamePrefixValidationResponse($applicationSettings, $destination->server)) {
             return $prefixValidation;
         }
-        if ($internalNameValidation = $this->customInternalNameValidationResponse($applicationSettings)) {
+        if ($internalNameValidation = $this->customInternalNameValidationResponse($applicationSettings, $destination->server)) {
             return $internalNameValidation;
         }
         if ($type === 'public') {
@@ -1545,7 +1814,7 @@ class ApplicationsController extends Controller
                 'git_repository' => ['string', 'required', new ValidGitRepositoryUrl],
                 'git_branch' => ['string', 'required', new ValidGitBranch],
                 'build_pack' => ['required', Rule::enum(BuildPackTypes::class)],
-                'ports_exposes' => 'string|regex:/^(\d+)(,\d+)*$/|nullable',
+                'ports_exposes' => ['nullable', ...ValidationPatterns::exposedPortsRules()],
                 'docker_compose_domains' => 'array|nullable',
                 'docker_compose_domains.*' => 'array:name,domain,redirect',
                 'docker_compose_domains.*.name' => 'string|required',
@@ -1574,7 +1843,7 @@ class ApplicationsController extends Controller
                 return response()->json([
                     'message' => 'Validation failed.',
                     'errors' => [
-                        'domains' => 'The domains field cannot be used for dockercompose applications. Use docker_compose_domains instead to set domains for individual services.',
+                        'domains' => ['The domains field cannot be used for dockercompose applications. Use docker_compose_domains instead to set domains for individual services.'],
                     ],
                 ], 422);
             }
@@ -1637,7 +1906,7 @@ class ApplicationsController extends Controller
                     if (isset($result['error'])) {
                         return response()->json([
                             'message' => 'Validation failed.',
-                            'errors' => ['docker_compose_domains' => $result['error']],
+                            'errors' => ['docker_compose_domains' => [$result['error']]],
                         ], 422);
                     }
 
@@ -1677,14 +1946,14 @@ class ApplicationsController extends Controller
                 if ($git_host === 'github.com') {
                     return response()->json([
                         'message' => 'Validation failed.',
-                        'errors' => ['git_https_password' => 'HTTPS credentials are not used for github.com. Use a GitHub App (POST /applications/private-github-app) for a private GitHub repository.'],
+                        'errors' => ['git_https_password' => ['HTTPS credentials are not used for github.com. Use a GitHub App (POST /applications/private-github-app) for a private GitHub repository.']],
                     ], 422);
                 }
                 $application->git_https_password = $request->input('git_https_password');
             } elseif ($request->filled('git_https_username')) {
                 return response()->json([
                     'message' => 'Validation failed.',
-                    'errors' => ['git_https_password' => 'The git_https_password is required with git_https_username.'],
+                    'errors' => ['git_https_password' => ['The git_https_password is required with git_https_username.']],
                 ], 422);
             }
             if ($git_host === 'github.com') {
@@ -1754,6 +2023,7 @@ class ApplicationsController extends Controller
             if ($tagNames !== []) {
                 $this->attachTagsToResource($application, $tagNames, $teamId);
             }
+            app(ResourceDnsRecords::class)->queueAutomaticRecords($application, []);
             $application->isConfigurationChanged(true);
 
             if ($instantDeploy) {
@@ -1789,13 +2059,14 @@ class ApplicationsController extends Controller
                 'uuid' => data_get($application, 'uuid'),
                 'domains' => data_get($application, 'fqdn'),
             ]))->setStatusCode(201);
-        } elseif ($type === 'private-gh-app') {
+        } elseif (in_array($type, ['private-gh-app', 'private-gitea-app'], true)) {
+            $sourceUuidField = $type === 'private-gh-app' ? 'github_app_uuid' : 'gitea_app_uuid';
             $validationRules = [
                 'git_repository' => 'string|required',
                 'git_branch' => ['string', 'required', new ValidGitBranch],
                 'build_pack' => ['required', Rule::enum(BuildPackTypes::class)],
-                'ports_exposes' => 'string|regex:/^(\d+)(,\d+)*$/|nullable',
-                'github_app_uuid' => 'string|required',
+                'ports_exposes' => ['nullable', ...ValidationPatterns::exposedPortsRules()],
+                $sourceUuidField => 'string|required',
                 'watch_paths' => 'string|nullable',
                 'docker_compose_domains' => 'array|nullable',
                 'docker_compose_domains.*' => 'array:name,domain,redirect',
@@ -1820,7 +2091,7 @@ class ApplicationsController extends Controller
                 return response()->json([
                     'message' => 'Validation failed.',
                     'errors' => [
-                        'domains' => 'The domains field cannot be used for dockercompose applications. Use docker_compose_domains instead to set domains for individual services.',
+                        'domains' => ['The domains field cannot be used for dockercompose applications. Use docker_compose_domains instead to set domains for individual services.'],
                     ],
                 ], 422);
             }
@@ -1836,39 +2107,14 @@ class ApplicationsController extends Controller
             if ($return instanceof JsonResponse) {
                 return $return;
             }
-            $githubApp = GithubApp::where('uuid', $githubAppUuid)
-                ->where(function ($query) use ($teamId) {
-                    $query->where('team_id', $teamId)
-                        ->orWhere('is_system_wide', true);
-                })
-                ->first();
-            if (! $githubApp) {
-                return response()->json(['message' => 'Github App not found.'], 404);
+            $this->authorize('useTeamCredentials', $environment);
+            $sourceRepository = $type === 'private-gh-app'
+                ? $this->githubAppRepository($request->github_app_uuid, $request->git_repository, $teamId)
+                : $this->giteaAppRepository($this->teamSourceByUuid(GiteaApp::class, $request->gitea_app_uuid, $teamId), $request->git_repository);
+            if ($sourceRepository instanceof JsonResponse) {
+                return $sourceRepository;
             }
-            $token = generateGithubInstallationToken($githubApp);
-            if (! $token) {
-                return response()->json(['message' => 'Failed to generate Github App token.'], 400);
-            }
-
-            $gitRepository = gitRepositorySlug($request->git_repository);
-
-            // Use direct API call to verify repository access instead of loading all repositories
-            // This is much faster and avoids timeouts for GitHub Apps with many repositories
-            $response = Http::GitHub($githubApp->api_url, $token)
-                ->timeout(20)
-                ->retry(3, 200, throw: false)
-                ->get("/repos/{$gitRepository}");
-
-            if ($response->status() === 404 || $response->status() === 403) {
-                return response()->json(['message' => 'Repository not found or not accessible by the GitHub App.'], 404);
-            }
-
-            if (! $response->successful()) {
-                return response()->json(['message' => 'Failed to verify repository access: '.($response->json()['message'] ?? 'Unknown error')], 400);
-            }
-
-            $gitRepositoryFound = $response->json();
-            $repository_project_id = data_get($gitRepositoryFound, 'id');
+            ['source' => $source, 'repository' => $gitRepository, 'repository_project_id' => $repository_project_id] = $sourceRepository;
 
             $application = new Application;
             removeUnnecessaryFieldsFromRequest($request);
@@ -1922,7 +2168,7 @@ class ApplicationsController extends Controller
                     if (isset($result['error'])) {
                         return response()->json([
                             'message' => 'Validation failed.',
-                            'errors' => ['docker_compose_domains' => $result['error']],
+                            'errors' => ['docker_compose_domains' => [$result['error']]],
                         ], 422);
                     }
 
@@ -1955,8 +2201,8 @@ class ApplicationsController extends Controller
             $application->destination_id = $destination->id;
             $application->destination_type = $destination->getMorphClass();
             $application->environment_id = $environment->id;
-            $application->source_type = $githubApp->getMorphClass();
-            $application->source_id = $githubApp->id;
+            $application->source_type = $source->getMorphClass();
+            $application->source_id = $source->id;
             $application->repository_project_id = $repository_project_id;
 
             if ($imageNameValidation = $this->sharedImageNameValidationResponse($application)) {
@@ -2017,6 +2263,7 @@ class ApplicationsController extends Controller
             if ($tagNames !== []) {
                 $this->attachTagsToResource($application, $tagNames, $teamId);
             }
+            app(ResourceDnsRecords::class)->queueAutomaticRecords($application, []);
             $application->isConfigurationChanged(true);
 
             if ($instantDeploy) {
@@ -2058,7 +2305,7 @@ class ApplicationsController extends Controller
                 'git_repository' => ['string', 'required', new ValidGitRepositoryUrl],
                 'git_branch' => ['string', 'required', new ValidGitBranch],
                 'build_pack' => ['required', Rule::enum(BuildPackTypes::class)],
-                'ports_exposes' => 'string|regex:/^(\d+)(,\d+)*$/|nullable',
+                'ports_exposes' => ['nullable', ...ValidationPatterns::exposedPortsRules()],
                 'private_key_uuid' => 'string|required',
                 'watch_paths' => 'string|nullable',
                 'docker_compose_domains' => 'array|nullable',
@@ -2086,7 +2333,7 @@ class ApplicationsController extends Controller
                 return response()->json([
                     'message' => 'Validation failed.',
                     'errors' => [
-                        'domains' => 'The domains field cannot be used for dockercompose applications. Use docker_compose_domains instead to set domains for individual services.',
+                        'domains' => ['The domains field cannot be used for dockercompose applications. Use docker_compose_domains instead to set domains for individual services.'],
                     ],
                 ], 422);
             }
@@ -2105,6 +2352,8 @@ class ApplicationsController extends Controller
             if (! $privateKey) {
                 return response()->json(['message' => 'Private Key not found.'], 404);
             }
+            $this->authorize('useTeamCredentials', $environment);
+            $this->authorize('useAsDeployKey', $privateKey);
 
             $application = new Application;
             removeUnnecessaryFieldsFromRequest($request);
@@ -2158,7 +2407,7 @@ class ApplicationsController extends Controller
                     if (isset($result['error'])) {
                         return response()->json([
                             'message' => 'Validation failed.',
-                            'errors' => ['docker_compose_domains' => $result['error']],
+                            'errors' => ['docker_compose_domains' => [$result['error']]],
                         ], 422);
                     }
 
@@ -2249,6 +2498,7 @@ class ApplicationsController extends Controller
             if ($tagNames !== []) {
                 $this->attachTagsToResource($application, $tagNames, $teamId);
             }
+            app(ResourceDnsRecords::class)->queueAutomaticRecords($application, []);
             $application->isConfigurationChanged(true);
 
             if ($instantDeploy) {
@@ -2309,7 +2559,7 @@ class ApplicationsController extends Controller
                 return response()->json([
                     'message' => 'Validation failed.',
                     'errors' => [
-                        'dockerfile' => 'The dockerfile should be base64 encoded.',
+                        'dockerfile' => ['The dockerfile should be base64 encoded.'],
                     ],
                 ], 422);
             }
@@ -2318,22 +2568,18 @@ class ApplicationsController extends Controller
                 return response()->json([
                     'message' => 'Validation failed.',
                     'errors' => [
-                        'dockerfile' => 'The dockerfile should be base64 encoded.',
+                        'dockerfile' => ['The dockerfile should be base64 encoded.'],
                     ],
                 ], 422);
             }
-            $dockerFile = base64_decode($request->dockerfile);
             removeUnnecessaryFieldsFromRequest($request);
-
-            $port = get_port_from_dockerfile($request->dockerfile);
-            if (! $port) {
-                $port = 80;
-            }
 
             $application = new Application;
             $application->fill($request->only($allowedFields));
             $application->fqdn = $fqdn;
-            $application->ports_exposes = $port;
+            $application->ports_exposes = $request->filled('ports_exposes')
+                ? $request->ports_exposes
+                : (string) (get_port_from_dockerfile($dockerFile) ?? 80);
             $application->build_pack = 'dockerfile';
             $application->dockerfile = $dockerFile;
             $application->destination_id = $destination->id;
@@ -2388,6 +2634,7 @@ class ApplicationsController extends Controller
             if ($tagNames !== []) {
                 $this->attachTagsToResource($application, $tagNames, $teamId);
             }
+            app(ResourceDnsRecords::class)->queueAutomaticRecords($application, []);
             $application->isConfigurationChanged(true);
 
             if ($instantDeploy) {
@@ -2423,7 +2670,7 @@ class ApplicationsController extends Controller
             $validationRules = [
                 'docker_registry_image_name' => ['required', 'string', 'max:255', new DockerImageFormat(allowVariableTag: true)],
                 'docker_registry_image_tag' => ValidationPatterns::dockerImageTagRules(),
-                'ports_exposes' => 'string|regex:/^(\d+)(,\d+)*$/|nullable',
+                'ports_exposes' => ['nullable', ...ValidationPatterns::exposedPortsRules()],
             ];
             $validationRules = array_merge(sharedDataApplications(), $validationRules);
             $validator = customApiValidator($request->all(), $validationRules);
@@ -2523,6 +2770,7 @@ class ApplicationsController extends Controller
             if ($tagNames !== []) {
                 $this->attachTagsToResource($application, $tagNames, $teamId);
             }
+            app(ResourceDnsRecords::class)->queueAutomaticRecords($application, []);
             $application->isConfigurationChanged(true);
 
             if ($instantDeploy) {
@@ -2924,7 +3172,7 @@ class ApplicationsController extends Controller
             } catch (\Throwable) {
                 return response()->json([
                     'message' => 'Validation failed.',
-                    'errors' => ['docker_compose_domains' => 'The Docker Compose configuration could not be parsed.'],
+                    'errors' => ['docker_compose_domains' => ['The Docker Compose configuration could not be parsed.']],
                 ], 422);
             }
 
@@ -2932,7 +3180,7 @@ class ApplicationsController extends Controller
             if (! is_array($services) || $services === []) {
                 return response()->json([
                     'message' => 'Validation failed.',
-                    'errors' => ['docker_compose_domains' => 'The Docker Compose configuration must define at least one service.'],
+                    'errors' => ['docker_compose_domains' => ['The Docker Compose configuration must define at least one service.']],
                 ], 422);
             }
 
@@ -2945,7 +3193,7 @@ class ApplicationsController extends Controller
             if ($requestedServices->diff($composeServices)->isNotEmpty()) {
                 return response()->json([
                     'message' => 'Validation failed.',
-                    'errors' => ['docker_compose_domains' => 'One or more Docker Compose services are invalid.'],
+                    'errors' => ['docker_compose_domains' => ['One or more Docker Compose services are invalid.']],
                 ], 422);
             }
 
@@ -2985,7 +3233,7 @@ class ApplicationsController extends Controller
             return response()->json([
                 'message' => 'Validation failed.',
                 'errors' => [
-                    $isCompose ? 'docker_compose_domains' : 'domains' => 'The same domain cannot be configured more than once.',
+                    $isCompose ? 'docker_compose_domains' : 'domains' => ['The same domain cannot be configured more than once.'],
                 ],
             ], 422);
         }
@@ -3008,7 +3256,7 @@ class ApplicationsController extends Controller
         if (isset($conflicts['error'])) {
             return response()->json([
                 'message' => 'Validation failed.',
-                'errors' => [$isCompose ? 'docker_compose_domains' : 'domains' => $conflicts['error']],
+                'errors' => [$isCompose ? 'docker_compose_domains' : 'domains' => [$conflicts['error']]],
             ], 422);
         }
         if ($conflicts['hasConflicts'] && ! $request->boolean('force_domain_override')) {
@@ -3109,6 +3357,7 @@ class ApplicationsController extends Controller
             new OA\Parameter(name: 'delete_volumes', in: 'query', required: false, description: 'Delete volumes.', schema: new OA\Schema(type: 'boolean', default: true)),
             new OA\Parameter(name: 'docker_cleanup', in: 'query', required: false, description: 'Run docker cleanup when the server disk usage is at or above its cleanup threshold. Skipped when a cleanup ran on the server in the last hour.', schema: new OA\Schema(type: 'boolean', default: true)),
             new OA\Parameter(name: 'delete_connected_networks', in: 'query', required: false, description: 'Delete connected networks.', schema: new OA\Schema(type: 'boolean', default: true)),
+            new OA\Parameter(name: 'delete_backups', in: 'query', required: false, description: 'Delete the storage backups, on the server and on S3.', schema: new OA\Schema(type: 'boolean', default: false)),
         ],
         responses: [
             new OA\Response(
@@ -3154,7 +3403,7 @@ class ApplicationsController extends Controller
 
         if (! $application) {
             return response()->json([
-                'message' => 'Application not found',
+                'message' => 'Application not found.',
             ], 404);
         }
 
@@ -3167,7 +3416,8 @@ class ApplicationsController extends Controller
             deleteVolumes: $request->boolean('delete_volumes', true),
             deleteConnectedNetworks: $request->boolean('delete_connected_networks', true),
             deleteConfigurations: $request->boolean('delete_configurations', true),
-            dockerCleanup: $request->boolean('docker_cleanup', true)
+            dockerCleanup: $request->boolean('docker_cleanup', true),
+            deleteBackups: $request->boolean('delete_backups', false),
         );
 
         auditLog('api.application.deleted', [
@@ -3211,6 +3461,7 @@ class ApplicationsController extends Controller
                         type: 'object',
                         properties: [
                             'github_app_uuid' => ['type' => 'string', 'description' => 'The Github App UUID.'],
+                            'gitea_app_uuid' => ['type' => 'string', 'description' => 'The Gitea App UUID. The source must be connected. Do not send it together with github_app_uuid.'],
                             'git_repository' => ['type' => 'string', 'description' => 'The git repository URL.'],
                             'git_branch' => ['type' => 'string', 'description' => 'The git branch.'],
                             'git_https_username' => ['type' => 'string', 'nullable' => true, 'description' => 'Username for HTTPS access to a private repository on a custom Git host. Send null to remove it.'],
@@ -3294,9 +3545,12 @@ class ApplicationsController extends Controller
                             'is_git_submodules_enabled' => ['type' => 'boolean', 'description' => 'Clone Git submodules.'],
                             'is_git_lfs_enabled' => ['type' => 'boolean', 'description' => 'Enable Git LFS.'],
                             'is_git_shallow_clone_enabled' => ['type' => 'boolean', 'description' => 'Use a shallow Git clone.'],
+                            'is_auto_cancel_queued_deployments_enabled' => ['type' => 'boolean', 'description' => 'Cancel older queued webhook deployments when a newer push arrives. Default: true.'],
+                            'is_auto_cancel_building_deployments_enabled' => ['type' => 'boolean', 'description' => 'Also stop an older webhook deployment that is still building when a newer push arrives. A deployment that already started to replace containers always finishes. This also cancels queued webhook deployments. Default: false.'],
                             'disable_build_cache' => ['type' => 'boolean', 'description' => 'Disable the build cache.'],
                             'inject_build_args_to_dockerfile' => ['type' => 'boolean', 'description' => 'Inject build arguments into the Dockerfile build.'],
                             'include_source_commit_in_build' => ['type' => 'boolean', 'description' => 'Include the source commit in the build.'],
+                            'include_network_hosts_in_build' => ['type' => 'boolean', 'description' => 'Add the containers of the destination network as build hosts.'],
                             'is_env_sorting_enabled' => ['type' => 'boolean', 'description' => 'Sort environment variables.'],
                             'redact_all_env_values_in_logs' => ['type' => 'boolean', 'description' => 'Redact all environment variable values in logs. When false, only locked (shown once) values are redacted. Requires team admin permissions.'],
                             'include_coolify_default_variables' => ['type' => 'boolean', 'default' => true, 'description' => 'Add the predefined COOLIFY_* variables (COOLIFY_URL, COOLIFY_FQDN, ...) to the environment. Requires team admin permissions. Redeploy to apply it.'],
@@ -3312,11 +3566,12 @@ class ApplicationsController extends Controller
                             'is_raw_compose_deployment_enabled' => ['type' => 'boolean', 'description' => 'Deploy the raw Docker Compose definition.'],
                             'is_log_drain_enabled' => ['type' => 'boolean', 'description' => 'Enable log drain for the application.'],
                             'is_gpu_enabled' => ['type' => 'boolean', 'description' => 'Enable GPU support.'],
-                            'gpu_driver' => ['type' => 'string', 'nullable' => true, 'description' => 'GPU driver name.'],
+                            'gpu_driver' => ['type' => 'string', 'description' => 'GPU driver name.'],
                             'gpu_count' => ['type' => 'string', 'nullable' => true, 'description' => 'Number of GPUs to allocate.'],
                             'gpu_device_ids' => ['type' => 'string', 'nullable' => true, 'description' => 'Comma-separated GPU device IDs.'],
                             'gpu_options' => ['type' => 'string', 'nullable' => true, 'description' => 'Additional GPU options.'],
                             'is_consistent_container_name_enabled' => ['type' => 'boolean', 'description' => 'Use a consistent container name across deployments.'],
+                            'is_image_scan_enabled' => ['type' => 'boolean', 'description' => 'Scan the images of the application for vulnerabilities. Needs image scanning on the server. Default true.'],
                             'custom_internal_name' => ['type' => 'string', 'nullable' => true, 'description' => 'Custom internal container name. Turns is_consistent_container_name_enabled on when that field is not sent; sending it as false together with a name returns 422.'],
                             'custom_container_name_prefix' => ['type' => 'string', 'nullable' => true, 'description' => 'Prefix for generated container names (prefix-20260908T141530). Slugified and unique across the instance.'],
                             'preview_url_template' => ['type' => 'string', 'description' => 'Preview URL template.'],
@@ -3407,11 +3662,16 @@ class ApplicationsController extends Controller
         $application = Application::ownedByCurrentTeamAPI($teamId)->where('uuid', $request->route('uuid'))->first();
         if (! $application) {
             return response()->json([
-                'message' => 'Application not found',
+                'message' => 'Application not found.',
             ], 404);
         }
 
         $this->authorize('update', $application);
+        $settingsBefore = $application->settings->getAttributes();
+
+        if ($request->boolean('use_build_server') && ! $application->settings->is_build_server_enabled) {
+            $this->authorize('useBuildServers', $application);
+        }
 
         if ($request->has('redact_all_env_values_in_logs') || $request->has('include_coolify_default_variables')) {
             $this->authorize('manageEnvironment', $application);
@@ -3425,13 +3685,14 @@ class ApplicationsController extends Controller
         $dnsCleanup = app(ManagedDnsRecordCleanup::class);
         $previousDnsHostnames = $dnsCleanup->hostnamesOf($application);
         $server = $application->destination->server;
-        $allowedFields = ['name', 'description', 'is_static', 'is_spa', 'is_auto_deploy_enabled', 'is_force_https_enabled', 'is_preview_deployments_enabled', 'domains', 'noindex_domains', 'git_repository', 'git_branch', 'git_commit_sha', 'git_https_username', 'git_https_password', 'docker_registry_image_name', 'docker_registry_image_tag', 'build_pack', 'static_image', 'install_command', 'build_command', 'start_command', 'ports_exposes', 'ports_mappings', 'custom_network_aliases', 'base_directory', 'publish_directory', 'health_check_enabled', 'health_check_type', 'health_check_command', 'health_check_path', 'health_check_port', 'health_check_host', 'health_check_method', 'health_check_return_code', 'health_check_scheme', 'health_check_response_text', 'health_check_interval', 'health_check_timeout', 'health_check_retries', 'health_check_start_period', 'limits_memory', 'limits_memory_swap', 'limits_memory_swappiness', 'limits_memory_reservation', 'limits_cpus', 'limits_cpuset', 'limits_cpu_shares', 'custom_labels', 'custom_docker_run_options', 'post_deployment_command', 'post_deployment_command_container', 'pre_deployment_command', 'pre_deployment_command_container', 'watch_paths', 'manual_webhook_secret_github', 'manual_webhook_secret_gitlab', 'manual_webhook_secret_bitbucket', 'manual_webhook_secret_gitea', 'dockerfile_location', 'dockerfile_target_build', 'docker_compose_location', 'docker_compose_custom_start_command', 'docker_compose_custom_build_command', 'docker_compose_domains', 'redirect', 'instant_deploy', 'use_build_server', 'use_build_secrets', 'custom_nginx_configuration', 'is_http_basic_auth_enabled', 'http_basic_auth_username', 'http_basic_auth_password', 'http_basic_auth_hash_algorithm', 'http_basic_auth_bcrypt_cost', 'http_basic_auth_argon2id_memory_cost', 'http_basic_auth_argon2id_time_cost', 'connect_to_docker_network', 'force_domain_override', 'is_container_label_escape_enabled', 'is_preserve_repository_enabled', 'preview_url_template', 'max_restart_count', 'github_app_uuid', 'dockerfile', ...self::APPLICATION_SETTING_FIELDS];
+        $allowedFields = ['name', 'description', 'is_static', 'is_spa', 'is_auto_deploy_enabled', 'is_force_https_enabled', 'is_preview_deployments_enabled', 'domains', 'noindex_domains', 'git_repository', 'git_branch', 'git_commit_sha', 'git_https_username', 'git_https_password', 'docker_registry_image_name', 'docker_registry_image_tag', 'build_pack', 'static_image', 'install_command', 'build_command', 'start_command', 'ports_exposes', 'ports_mappings', 'custom_network_aliases', 'base_directory', 'publish_directory', 'health_check_enabled', 'health_check_type', 'health_check_command', 'health_check_path', 'health_check_port', 'health_check_host', 'health_check_method', 'health_check_return_code', 'health_check_scheme', 'health_check_response_text', 'health_check_interval', 'health_check_timeout', 'health_check_retries', 'health_check_start_period', 'limits_memory', 'limits_memory_swap', 'limits_memory_swappiness', 'limits_memory_reservation', 'limits_cpus', 'limits_cpuset', 'limits_cpu_shares', 'custom_labels', 'custom_docker_run_options', 'post_deployment_command', 'post_deployment_command_container', 'pre_deployment_command', 'pre_deployment_command_container', 'watch_paths', 'manual_webhook_secret_github', 'manual_webhook_secret_gitlab', 'manual_webhook_secret_bitbucket', 'manual_webhook_secret_gitea', 'dockerfile_location', 'dockerfile_target_build', 'docker_compose_location', 'docker_compose_custom_start_command', 'docker_compose_custom_build_command', 'docker_compose_domains', 'redirect', 'instant_deploy', 'use_build_server', 'use_build_secrets', 'custom_nginx_configuration', 'is_http_basic_auth_enabled', 'http_basic_auth_username', 'http_basic_auth_password', 'http_basic_auth_hash_algorithm', 'http_basic_auth_bcrypt_cost', 'http_basic_auth_argon2id_memory_cost', 'http_basic_auth_argon2id_time_cost', 'connect_to_docker_network', 'force_domain_override', 'is_container_label_escape_enabled', 'is_preserve_repository_enabled', 'preview_url_template', 'max_restart_count', 'github_app_uuid', 'gitea_app_uuid', 'dockerfile', ...self::APPLICATION_SETTING_FIELDS];
 
         $validationRules = [
-            'name' => 'string|max:255',
+            'name' => ValidationPatterns::nameRules(required: false, nullable: false),
             'github_app_uuid' => 'string',
+            'gitea_app_uuid' => 'string',
             'dockerfile' => 'string',
-            'description' => 'string|nullable',
+            'description' => ValidationPatterns::descriptionRules(),
             'watch_paths' => 'string|nullable',
             'docker_compose_domains' => 'array|nullable',
             'docker_compose_domains.*' => 'array:name,domain,redirect',
@@ -3439,41 +3700,38 @@ class ApplicationsController extends Controller
             'docker_compose_domains.*.domain' => ValidationPatterns::applicationDomainRules(),
             'docker_compose_domains.*.redirect' => 'nullable|string|in:www,non-www,both',
             'custom_nginx_configuration' => 'string|nullable',
-            'is_http_basic_auth_enabled' => 'boolean|nullable',
+            'is_http_basic_auth_enabled' => 'boolean',
             'is_preview_deployments_enabled' => 'boolean|nullable',
             'http_basic_auth_username' => 'string',
             // bcrypt ignores everything after 72 bytes. Labels for Traefik always use bcrypt and are also generated on
             // Caddy servers when "Labels for all supported proxies" is selected, so that the proxy can be switched easily.
             'http_basic_auth_password' => 'string|max:72',
             'include_source_commit_in_build' => 'boolean',
-            'ports_exposes' => 'nullable|string|regex:/^(\d+)(,\d+)*$/',
+            'ports_exposes' => ['nullable', ...ValidationPatterns::exposedPortsRules()],
         ];
         $validationRules = array_merge(sharedDataApplications($application), $validationRules);
+        // A token without read:sensitive reads the repository URL without its credentials. Sending it back keeps them.
+        // A token that reads them gets the full URL, so the URL without credentials removes them.
+        if ($request->has('git_repository') && ! canReadResourceSecretsFromApi($application) && $request->input('git_repository') !== $application->git_repository
+            && $request->input('git_repository') === gitUrlWithoutCredentials($application->git_repository)) {
+            $request->merge(['git_repository' => $application->git_repository]);
+        }
+        // A change of Gitea source checks the repository against the Gitea instance below.
+        if ($request->input('git_repository') !== $application->git_repository && ! $request->has('gitea_app_uuid')) {
+            $validationRules['git_repository'] = ['string', new ValidGitRepositoryUrl(allowRepositoryPath: true)];
+        }
         $validationMessages = [
+            ...ValidationPatterns::combinedMessages(),
             'docker_compose_domains.*.array' => 'An item in the docker_compose_domains array has invalid fields. Only name, domain, and redirect fields are supported.',
         ];
         $validator = Validator::make($request->all(), $validationRules, $validationMessages);
 
-        // Validate ports_exposes
-        if ($request->filled('ports_exposes')) {
-            $ports = explode(',', $request->ports_exposes);
-            foreach ($ports as $port) {
-                if (! is_numeric($port) || (int) $port < 1 || (int) $port > 65535) {
-                    return response()->json([
-                        'message' => 'Validation failed.',
-                        'errors' => [
-                            'ports_exposes' => 'The ports_exposes should be a comma separated list of numbers.',
-                        ],
-                    ], 422);
-                }
-            }
-        }
         if ($request->has('custom_nginx_configuration') && ! is_null($request->custom_nginx_configuration)) {
             if (! isBase64Encoded($request->custom_nginx_configuration)) {
                 return response()->json([
                     'message' => 'Validation failed.',
                     'errors' => [
-                        'custom_nginx_configuration' => 'The custom_nginx_configuration should be base64 encoded.',
+                        'custom_nginx_configuration' => ['The custom_nginx_configuration should be base64 encoded.'],
                     ],
                 ], 422);
             }
@@ -3482,7 +3740,7 @@ class ApplicationsController extends Controller
                 return response()->json([
                     'message' => 'Validation failed.',
                     'errors' => [
-                        'custom_nginx_configuration' => 'The custom_nginx_configuration should be base64 encoded.',
+                        'custom_nginx_configuration' => ['The custom_nginx_configuration should be base64 encoded.'],
                     ],
                 ], 422);
             }
@@ -3495,7 +3753,7 @@ class ApplicationsController extends Controller
                 return response()->json([
                     'message' => 'Validation failed.',
                     'errors' => [
-                        'dockerfile' => 'The dockerfile can only be updated for applications created from a Dockerfile.',
+                        'dockerfile' => ['The dockerfile can only be updated for applications created from a Dockerfile.'],
                     ],
                 ], 422);
             }
@@ -3504,7 +3762,7 @@ class ApplicationsController extends Controller
                 return response()->json([
                     'message' => 'Validation failed.',
                     'errors' => [
-                        'dockerfile' => 'The dockerfile should be base64 encoded.',
+                        'dockerfile' => ['The dockerfile should be base64 encoded.'],
                     ],
                 ], 422);
             }
@@ -3530,39 +3788,39 @@ class ApplicationsController extends Controller
                 'errors' => $errors,
             ], 422);
         }
-        $githubApp = null;
-        if ($request->has('github_app_uuid')) {
+        $newSource = null;
+        if ($request->has('github_app_uuid') && $request->has('gitea_app_uuid')) {
+            return response()->json([
+                'message' => 'Validation failed.',
+                'errors' => ['gitea_app_uuid' => ['Send only one of github_app_uuid or gitea_app_uuid.']],
+            ], 422);
+        }
+        foreach (['github_app_uuid' => GithubApp::class, 'gitea_app_uuid' => GiteaApp::class] as $sourceUuidField => $sourceClass) {
+            if (! $request->has($sourceUuidField)) {
+                continue;
+            }
             if ($application->build_pack === 'dockerimage' || filled($application->dockerfile) || $application->deploymentType() === 'deploy_key') {
                 return response()->json([
                     'message' => 'Validation failed.',
                     'errors' => [
-                        'github_app_uuid' => 'The github_app_uuid can only be changed for applications deployed from a GitHub App or public repository.',
+                        $sourceUuidField => ["The {$sourceUuidField} can only be changed for applications deployed from a Git source or public repository."],
                     ],
                 ], 422);
             }
-            $githubApp = GithubApp::where('uuid', $request->github_app_uuid)
-                ->where(fn ($query) => $query->where('team_id', $teamId)->orWhere('is_system_wide', true))
-                ->first();
-            if (! $githubApp?->isConnected()) {
-                return response()->json(['message' => 'Github App not found.'], 404);
+            $newSource = $this->teamSourceByUuid($sourceClass, $request->input($sourceUuidField), $teamId);
+            if (! $newSource?->isConnected()) {
+                return response()->json(['message' => $sourceClass === GithubApp::class ? 'Github App not found.' : 'Gitea App not found.'], 404);
+            }
+            if (! $application->source?->is($newSource)) {
+                $this->authorize('useTeamCredentials', $application);
             }
         }
-
-        $githubApp = null;
-        if ($request->has('github_app_uuid')) {
-            if ($application->build_pack === 'dockerimage' || filled($application->dockerfile) || $application->deploymentType() === 'deploy_key') {
-                return response()->json([
-                    'message' => 'Validation failed.',
-                    'errors' => [
-                        'github_app_uuid' => 'The github_app_uuid can only be changed for applications deployed from a GitHub App or public repository.',
-                    ],
-                ], 422);
-            }
-            $githubApp = GithubApp::where('uuid', $request->github_app_uuid)
-                ->where(fn ($query) => $query->where('team_id', $teamId)->orWhere('is_system_wide', true))
-                ->first();
-            if (! $githubApp?->isConnected()) {
-                return response()->json(['message' => 'Github App not found.'], 404);
+        $giteaRepository = null;
+        if ($newSource instanceof GiteaApp) {
+            // Gitea clones and webhooks need owner/name and the repository ID of the new source.
+            $giteaRepository = $this->giteaAppRepository($newSource, (string) $request->input('git_repository', $application->git_repository));
+            if ($giteaRepository instanceof JsonResponse) {
+                return $giteaRepository;
             }
         }
 
@@ -3570,13 +3828,13 @@ class ApplicationsController extends Controller
             if ($application->deploymentType() !== 'other') {
                 return response()->json([
                     'message' => 'Validation failed.',
-                    'errors' => ['git_https_password' => 'HTTPS credentials can only be used by applications that clone a repository without a Git source or deploy key.'],
+                    'errors' => ['git_https_password' => ['HTTPS credentials can only be used by applications that clone a repository without a Git source or deploy key.']],
                 ], 422);
             }
             if ($request->filled('git_https_username') && ! $request->filled('git_https_password') && blank($application->git_https_password)) {
                 return response()->json([
                     'message' => 'Validation failed.',
-                    'errors' => ['git_https_password' => 'The git_https_password is required with git_https_username.'],
+                    'errors' => ['git_https_password' => ['The git_https_password is required with git_https_username.']],
                 ], 422);
             }
         }
@@ -3589,7 +3847,7 @@ class ApplicationsController extends Controller
         if ($requestedImage->isDirty(['docker_registry_image_name', 'build_pack']) && $imageNameValidation = $this->sharedImageNameValidationResponse($requestedImage)) {
             return $imageNameValidation;
         }
-        if ($internalNameValidation = $this->customInternalNameValidationResponse($applicationSettings)) {
+        if ($internalNameValidation = $this->customInternalNameValidationResponse($applicationSettings, $application->destination->server, $application)) {
             return $internalNameValidation;
         }
         $requestedBuildPack = $request->input('build_pack', $application->build_pack);
@@ -3597,7 +3855,7 @@ class ApplicationsController extends Controller
             return response()->json([
                 'message' => 'Validation failed.',
                 'errors' => [
-                    'is_raw_compose_deployment_enabled' => 'Raw compose deployment can only be enabled for Docker Compose applications.',
+                    'is_raw_compose_deployment_enabled' => ['Raw compose deployment can only be enabled for Docker Compose applications.'],
                 ],
             ], 422);
         }
@@ -3636,7 +3894,7 @@ class ApplicationsController extends Controller
             return response()->json([
                 'message' => 'Validation failed.',
                 'errors' => [
-                    'domains' => 'The domains field cannot be used for dockercompose applications. Use docker_compose_domains instead to set domains for individual services.',
+                    'domains' => ['The domains field cannot be used for dockercompose applications. Use docker_compose_domains instead to set domains for individual services.'],
                 ],
             ], 422);
         }
@@ -3661,7 +3919,7 @@ class ApplicationsController extends Controller
             if (isset($result['error'])) {
                 return response()->json([
                     'message' => 'Validation failed.',
-                    'errors' => ['domains' => $result['error']],
+                    'errors' => ['domains' => [$result['error']]],
                 ], 422);
             }
 
@@ -3681,7 +3939,7 @@ class ApplicationsController extends Controller
                 return response()->json([
                     'message' => 'Validation failed.',
                     'errors' => [
-                        'docker_compose_domains' => 'Cannot set docker_compose_domains without docker_compose_raw. Reload the compose file from the git repository first.',
+                        'docker_compose_domains' => ['Cannot set docker_compose_domains without docker_compose_raw. Reload the compose file from the git repository first.'],
                     ],
                 ], 422);
             }
@@ -3731,7 +3989,7 @@ class ApplicationsController extends Controller
                 if (isset($result['error'])) {
                     return response()->json([
                         'message' => 'Validation failed.',
-                        'errors' => ['docker_compose_domains' => $result['error']],
+                        'errors' => ['docker_compose_domains' => [$result['error']]],
                     ], 422);
                 }
 
@@ -3774,108 +4032,121 @@ class ApplicationsController extends Controller
         $isContainerLabelEscapeEnabled = $request->boolean('is_container_label_escape_enabled');
         $isPreserveRepositoryEnabled = $request->boolean('is_preserve_repository_enabled');
         $includeSourceCommitInBuild = $request->boolean('include_source_commit_in_build');
-        if (isset($useBuildServer)) {
-            $application->settings->is_build_server_enabled = $useBuildServer;
-            $application->settings->save();
-        }
-        if (isset($useBuildSecrets)) {
-            $application->settings->use_build_secrets = $useBuildSecrets;
-            $application->settings->save();
-        }
-
-        if (isset($isStatic)) {
-            $application->settings->is_static = $isStatic;
-            $application->settings->save();
-        }
-
-        if (isset($isSpa)) {
-            $application->settings->is_spa = $isSpa;
-            $application->settings->save();
-        }
-
-        if (isset($isAutoDeployEnabled)) {
-            $application->settings->is_auto_deploy_enabled = $isAutoDeployEnabled;
-            $application->settings->save();
-        }
-
-        if (isset($isForceHttpsEnabled)) {
-            $application->settings->is_force_https_enabled = $isForceHttpsEnabled;
-            $application->settings->save();
-        }
-
-        if (isset($isPreviewDeploymentsEnabled)) {
-            $application->settings->is_preview_deployments_enabled = $isPreviewDeploymentsEnabled;
-            $application->settings->save();
-        }
-
-        if (isset($connectToDockerNetwork)) {
-            $application->settings->connect_to_docker_network = $connectToDockerNetwork;
-            $application->settings->save();
-        }
-
-        if ($request->has('is_container_label_escape_enabled')) {
-            $application->settings->is_container_label_escape_enabled = $isContainerLabelEscapeEnabled;
-            $application->settings->save();
-        }
-        if ($request->has('is_preserve_repository_enabled')) {
-            $application->settings->is_preserve_repository_enabled = $isPreserveRepositoryEnabled;
-            $application->settings->save();
-        }
-        if ($request->has('include_source_commit_in_build')) {
-            $application->settings->include_source_commit_in_build = $includeSourceCommitInBuild;
-            $application->settings->save();
-        }
-        $this->applyApplicationSettings($application, $applicationSettings);
-        removeUnnecessaryFieldsFromRequest($request);
-
-        $data = $request->only($allowedFields);
-        if ($requestHasDomains && $server->isProxyShouldRun()) {
-            data_set($data, 'fqdn', $domains);
-        }
-
-        if ($dockerComposeDomainsJson->count() > 0) {
-            [$dockerComposeDomainsJson, $domainPortOverrides] = $this->normalizeDockerComposeDomainPorts(
-                $dockerComposeDomainsJson,
-                $application->domain_port_overrides,
-            );
-            data_set($data, 'docker_compose_domains', json_encode($dockerComposeDomainsJson));
-            data_set($data, 'domain_port_overrides', $domainPortOverrides);
-        }
-        $requestHasNoindexDomains = $request->has('noindex_domains');
-        data_forget($data, 'noindex_domains');
-        $application->fill($data);
-        if ($request->exists('git_https_password')) {
-            $application->git_https_password = $request->filled('git_https_password') ? $request->input('git_https_password') : null;
-            if (blank($application->git_https_password)) {
-                $application->git_https_username = null;
+        // A failed save keeps none of the changes. The audit event and the deployment follow the commit.
+        DB::transaction(function () use ($application, $request, $useBuildServer, $useBuildSecrets, $isStatic, $isSpa, $isAutoDeployEnabled, $isForceHttpsEnabled, $isPreviewDeploymentsEnabled, $connectToDockerNetwork, $isContainerLabelEscapeEnabled, $isPreserveRepositoryEnabled, $includeSourceCommitInBuild, $applicationSettings, $allowedFields, $requestHasDomains, $server, $domains, $dockerComposeDomainsJson, $newSource, $giteaRepository, $requestHasHttpBasicAuth): void {
+            if (isset($useBuildServer)) {
+                $application->settings->is_build_server_enabled = $useBuildServer;
+                $application->settings->save();
             }
-        }
-        if ($githubApp && ($application->source_id !== $githubApp->id || $application->source_type !== $githubApp->getMorphClass())) {
-            $application->source_id = $githubApp->id;
-            $application->source_type = $githubApp->getMorphClass();
-            // The next deployment fetches the repository ID from the new source.
-            $application->repository_project_id = null;
-        }
-        if ($requestHasNoindexDomains) {
-            // Must run after fqdn is filled: flags are kept only for domains the app still has.
-            $application->setNoindexDomains($request->input('noindex_domains') ?? []);
-        }
-        if ($application->settings->is_container_label_readonly_enabled && ($requestHasDomains || $requestHasNoindexDomains || $requestHasHttpBasicAuth || $application->isDirty('ports_exposes')) && $server->isProxyShouldRun()) {
-            $application->custom_labels = str(implode('|coolify|', generateLabelsApplication($application)))->replace('|coolify|', "\n");
-        }
-        $application->withoutAuditLogging(fn () => $application->save());
-        if ($application->wasChanged('dockerfile')) {
-            $application->parseHealthcheckFromDockerfile($application->dockerfile);
-        }
+            if (isset($useBuildSecrets)) {
+                $application->settings->use_build_secrets = $useBuildSecrets;
+                $application->settings->save();
+            }
+
+            if (isset($isStatic)) {
+                $application->settings->is_static = $isStatic;
+                $application->settings->save();
+            }
+
+            if (isset($isSpa)) {
+                $application->settings->is_spa = $isSpa;
+                $application->settings->save();
+            }
+
+            if (isset($isAutoDeployEnabled)) {
+                $application->settings->is_auto_deploy_enabled = $isAutoDeployEnabled;
+                $application->settings->save();
+            }
+
+            if (isset($isForceHttpsEnabled)) {
+                $application->settings->is_force_https_enabled = $isForceHttpsEnabled;
+                $application->settings->save();
+            }
+
+            if (isset($isPreviewDeploymentsEnabled)) {
+                $application->settings->is_preview_deployments_enabled = $isPreviewDeploymentsEnabled;
+                $application->settings->save();
+            }
+
+            if (isset($connectToDockerNetwork)) {
+                $application->settings->connect_to_docker_network = $connectToDockerNetwork;
+                $application->settings->save();
+            }
+
+            if ($request->has('is_container_label_escape_enabled')) {
+                $application->settings->is_container_label_escape_enabled = $isContainerLabelEscapeEnabled;
+                $application->settings->save();
+            }
+            if ($request->has('is_preserve_repository_enabled')) {
+                $application->settings->is_preserve_repository_enabled = $isPreserveRepositoryEnabled;
+                $application->settings->save();
+            }
+            if ($request->has('include_source_commit_in_build')) {
+                $application->settings->include_source_commit_in_build = $includeSourceCommitInBuild;
+                $application->settings->save();
+            }
+            $this->applyApplicationSettings($application, $applicationSettings);
+            removeUnnecessaryFieldsFromRequest($request);
+
+            $data = $request->only($allowedFields);
+            if ($requestHasDomains && $server->isProxyShouldRun()) {
+                data_set($data, 'fqdn', $domains);
+            }
+
+            if ($dockerComposeDomainsJson->count() > 0) {
+                [$dockerComposeDomainsJson, $domainPortOverrides] = $this->normalizeDockerComposeDomainPorts(
+                    $dockerComposeDomainsJson,
+                    $application->domain_port_overrides,
+                );
+                data_set($data, 'docker_compose_domains', json_encode($dockerComposeDomainsJson));
+                data_set($data, 'domain_port_overrides', $domainPortOverrides);
+            }
+            $requestHasNoindexDomains = $request->has('noindex_domains');
+            data_forget($data, 'noindex_domains');
+            $application->fill($data);
+            if ($request->exists('git_https_password')) {
+                $application->git_https_password = $request->filled('git_https_password') ? $request->input('git_https_password') : null;
+                if (blank($application->git_https_password)) {
+                    $application->git_https_username = null;
+                }
+            }
+            if ($newSource && ($application->source_id !== $newSource->id || $application->source_type !== $newSource->getMorphClass())) {
+                $application->source_id = $newSource->id;
+                $application->source_type = $newSource->getMorphClass();
+                // The next deployment fetches the repository ID from a GitHub App.
+                $application->repository_project_id = null;
+            }
+            if ($giteaRepository) {
+                $application->git_repository = $giteaRepository['repository'];
+                $application->repository_project_id = $giteaRepository['repository_project_id'];
+            }
+            if ($requestHasNoindexDomains) {
+                // Must run after fqdn is filled: flags are kept only for domains the app still has.
+                $application->setNoindexDomains($request->input('noindex_domains') ?? []);
+            }
+            if ($application->settings->is_container_label_readonly_enabled && ($requestHasDomains || $requestHasNoindexDomains || $requestHasHttpBasicAuth || $application->isDirty('ports_exposes')) && $server->isProxyShouldRun()) {
+                $application->custom_labels = str(implode('|coolify|', generateLabelsApplication($application)))->replace('|coolify|', "\n");
+            }
+            $application->withoutAuditLogging(fn () => $application->save());
+            if ($application->wasChanged('dockerfile')) {
+                $application->parseHealthcheckFromDockerfile($application->dockerfile);
+            }
+        });
         $dnsCleanup->queueReleaseOfRemovedHostnames($application, $previousDnsHostnames, (int) $teamId);
         app(ResourceDnsRecords::class)->queueAutomaticRecords($application, $previousDnsHostnames);
 
-        auditLog('api.application.updated', [
-            'team_id' => $teamId,
-            'application_uuid' => $application->uuid,
-            'application_name' => $application->name,
-            'changed_fields' => array_values(array_intersect($allowedFields, array_keys($request->all()))),
-        ]);
+        $changedSettings = collect($application->settings->getAttributes())
+            ->reject(fn (mixed $value, string $field): bool => $field === 'updated_at' || ($settingsBefore[$field] ?? null) == $value)
+            ->keys();
+        $changedFields = [...auditSavedFields($application), ...$changedSettings];
+        if ($changedFields !== []) {
+            auditLog('api.application.updated', [
+                'team_id' => $teamId,
+                'application_uuid' => $application->uuid,
+                'application_name' => $application->name,
+                'changed_fields' => $changedFields,
+            ]);
+        }
 
         if ($instantDeploy) {
             $deployment_uuid = new_public_id();
@@ -3955,7 +4226,7 @@ class ApplicationsController extends Controller
 
         if (! $application) {
             return response()->json([
-                'message' => 'Application not found',
+                'message' => 'Application not found.',
             ], 404);
         }
 
@@ -4017,7 +4288,7 @@ class ApplicationsController extends Controller
                             'is_preview' => ['type' => 'boolean', 'description' => 'The flag to indicate if the environment variable is used in preview deployments.'],
                             'is_literal' => ['type' => 'boolean', 'description' => 'The flag to indicate if the environment variable is a literal, nothing espaced.'],
                             'is_multiline' => ['type' => 'boolean', 'description' => 'The flag to indicate if the environment variable is multiline.'],
-                            'is_shown_once' => ['type' => 'boolean', 'description' => 'If true, the saved value is hidden in the UI and API responses. MCP never returns environment variable values.'],
+                            'is_shown_once' => ['type' => 'boolean', 'description' => 'If true, the saved value is hidden in the UI and API responses. A lock is permanent: false does not unlock a locked variable, but a new value can still replace the locked one. MCP never returns environment variable values.'],
                         ],
                     ),
                 ),
@@ -4067,7 +4338,7 @@ class ApplicationsController extends Controller
 
         if (! $application) {
             return response()->json([
-                'message' => 'Application not found',
+                'message' => 'Application not found.',
             ], 404);
         }
 
@@ -4117,15 +4388,20 @@ class ApplicationsController extends Controller
             $env->value = $request->value;
         }
         $env->fill($request->only(['is_literal', 'is_multiline', 'is_shown_once', 'is_runtime', 'is_buildtime', 'comment']));
-        $env->save();
+        // One audit row with the application context, instead of a second row from the model.
+        $env->withoutAuditLogging(fn () => $env->save());
+        $changedFields = auditSavedFields($env);
 
-        auditLog('api.application.env_updated', [
-            'team_id' => $teamId,
-            'application_uuid' => $application->uuid,
-            'env_uuid' => $env->uuid,
-            'env_key' => $env->key,
-            'is_preview' => (bool) $is_preview,
-        ]);
+        if ($changedFields !== []) {
+            auditLog('api.application.env_updated', [
+                'team_id' => $teamId,
+                'application_uuid' => $application->uuid,
+                'env_uuid' => $env->uuid,
+                'env_key' => $env->key,
+                'is_preview' => (bool) $is_preview,
+                'changed_fields' => $changedFields,
+            ]);
+        }
 
         return response()->json($this->removeSensitiveData($env))->setStatusCode(201);
     }
@@ -4170,7 +4446,7 @@ class ApplicationsController extends Controller
                                         'is_preview' => ['type' => 'boolean', 'description' => 'The flag to indicate if the environment variable is used in preview deployments.'],
                                         'is_literal' => ['type' => 'boolean', 'description' => 'The flag to indicate if the environment variable is a literal, nothing espaced.'],
                                         'is_multiline' => ['type' => 'boolean', 'description' => 'The flag to indicate if the environment variable is multiline.'],
-                                        'is_shown_once' => ['type' => 'boolean', 'description' => 'If true, the saved value is hidden in the UI and API responses. MCP never returns environment variable values.'],
+                                        'is_shown_once' => ['type' => 'boolean', 'description' => 'If true, the saved value is hidden in the UI and API responses. A lock is permanent: false does not unlock a locked variable, but a new value can still replace the locked one. MCP never returns environment variable values.'],
                                     ],
                                 ),
                             ],
@@ -4223,7 +4499,7 @@ class ApplicationsController extends Controller
 
         if (! $application) {
             return response()->json([
-                'message' => 'Application not found',
+                'message' => 'Application not found.',
             ], 404);
         }
 
@@ -4268,15 +4544,12 @@ class ApplicationsController extends Controller
             $is_multi_line = $item->get('is_multiline') ?? false;
             $is_shown_once = $item->get('is_shown_once') ?? false;
             $key = str($item->get('key'))->trim()->replace(' ', '_')->value;
-            if ($is_preview) {
-                $env = $application->environment_variables_preview()->where('key', $key)->first();
-                if ($env) {
-                    if ($item->has('value')) {
-                        $env->value = $item->get('value');
-                    }
-                    $env->fill($item->only(['is_literal', 'is_multiline', 'is_shown_once', 'is_runtime', 'is_buildtime', 'comment'])->all());
-                    $env->save();
-                } else {
+            $findVariable = fn () => ($is_preview ? $application->environment_variables_preview() : $application->environment_variables())
+                ->where('key', $key)
+                ->first();
+            $env = $findVariable();
+            if (! $env) {
+                try {
                     $env = $application->environment_variables()->create([
                         'key' => $item->get('key'),
                         'value' => $item->get('value'),
@@ -4290,31 +4563,19 @@ class ApplicationsController extends Controller
                         'resourceable_type' => get_class($application),
                         'resourceable_id' => $application->id,
                     ]);
-                }
-            } else {
-                $env = $application->environment_variables()->where('key', $key)->first();
-                if ($env) {
-                    if ($item->has('value')) {
-                        $env->value = $item->get('value');
-                    }
-                    $env->fill($item->only(['is_literal', 'is_multiline', 'is_shown_once', 'is_runtime', 'is_buildtime', 'comment'])->all());
-                    $env->save();
-                } else {
-                    $env = $application->environment_variables()->create([
-                        'key' => $item->get('key'),
-                        'value' => $item->get('value'),
-                        'is_preview' => $is_preview,
-                        'is_literal' => $is_literal,
-                        'is_multiline' => $is_multi_line,
-                        'is_shown_once' => $is_shown_once,
-                        'is_runtime' => $item->get('is_runtime', true),
-                        'is_buildtime' => $item->get('is_buildtime', true),
-                        'comment' => $item->get('comment'),
-                        'resourceable_type' => get_class($application),
-                        'resourceable_id' => $application->id,
-                    ]);
+                    $returnedEnvs->push($this->removeSensitiveData($env));
+
+                    continue;
+                } catch (UniqueConstraintViolationException) {
+                    // Another request added the key after the check above, so update its variable.
+                    $env = $findVariable();
                 }
             }
+            if ($item->has('value')) {
+                $env->value = $item->get('value');
+            }
+            $env->fill($item->only(['is_literal', 'is_multiline', 'is_shown_once', 'is_runtime', 'is_buildtime', 'comment'])->all());
+            $env->save();
             $returnedEnvs->push($this->removeSensitiveData($env));
         }
 
@@ -4360,7 +4621,7 @@ class ApplicationsController extends Controller
                         'is_preview' => ['type' => 'boolean', 'description' => 'The flag to indicate if the environment variable is used in preview deployments.'],
                         'is_literal' => ['type' => 'boolean', 'description' => 'The flag to indicate if the environment variable is a literal, nothing espaced.'],
                         'is_multiline' => ['type' => 'boolean', 'description' => 'The flag to indicate if the environment variable is multiline.'],
-                        'is_shown_once' => ['type' => 'boolean', 'description' => 'If true, the saved value is hidden in the UI and API responses. MCP never returns environment variable values.'],
+                        'is_shown_once' => ['type' => 'boolean', 'description' => 'If true, the saved value is hidden in the UI and API responses. A lock is permanent: false does not unlock a locked variable, but a new value can still replace the locked one. MCP never returns environment variable values.'],
                     ],
                 ),
             ),
@@ -4407,7 +4668,7 @@ class ApplicationsController extends Controller
 
         if (! $application) {
             return response()->json([
-                'message' => 'Application not found',
+                'message' => 'Application not found.',
             ], 404);
         }
 
@@ -4445,74 +4706,42 @@ class ApplicationsController extends Controller
         }
         $is_preview = $request->is_preview ?? false;
         $key = str($request->key)->trim()->replace(' ', '_')->value;
+        $existingVariables = $is_preview ? $application->environment_variables_preview : $application->environment_variables;
 
-        if ($is_preview) {
-            $env = $application->environment_variables_preview->where('key', $key)->first();
-            if ($env) {
-                return response()->json([
-                    'message' => 'Environment variable already exists. Use PATCH request to update it.',
-                ], 409);
-            } else {
-                $env = $application->environment_variables()->create([
-                    'key' => $request->key,
-                    'value' => $request->value,
-                    'is_preview' => $request->is_preview ?? false,
-                    'is_literal' => $request->is_literal ?? false,
-                    'is_multiline' => $request->is_multiline ?? false,
-                    'is_shown_once' => $request->is_shown_once ?? false,
-                    'is_runtime' => $request->is_runtime ?? true,
-                    'is_buildtime' => $request->is_buildtime ?? true,
-                    'comment' => $request->comment ?? null,
-                    'resourceable_type' => get_class($application),
-                    'resourceable_id' => $application->id,
-                ]);
-
-                auditLog('api.application.env_created', [
-                    'team_id' => $teamId,
-                    'application_uuid' => $application->uuid,
-                    'env_uuid' => $env->uuid,
-                    'env_key' => $env->key,
-                    'is_preview' => (bool) $is_preview,
-                ]);
-
-                return response()->json([
-                    'uuid' => $env->uuid,
-                ])->setStatusCode(201);
-            }
-        } else {
-            $env = $application->environment_variables->where('key', $key)->first();
-            if ($env) {
-                return response()->json([
-                    'message' => 'Environment variable already exists. Use PATCH request to update it.',
-                ], 409);
-            } else {
-                $env = $application->environment_variables()->create([
-                    'key' => $request->key,
-                    'value' => $request->value,
-                    'is_preview' => $request->is_preview ?? false,
-                    'is_literal' => $request->is_literal ?? false,
-                    'is_multiline' => $request->is_multiline ?? false,
-                    'is_shown_once' => $request->is_shown_once ?? false,
-                    'is_runtime' => $request->is_runtime ?? true,
-                    'is_buildtime' => $request->is_buildtime ?? true,
-                    'comment' => $request->comment ?? null,
-                    'resourceable_type' => get_class($application),
-                    'resourceable_id' => $application->id,
-                ]);
-
-                auditLog('api.application.env_created', [
-                    'team_id' => $teamId,
-                    'application_uuid' => $application->uuid,
-                    'env_uuid' => $env->uuid,
-                    'env_key' => $env->key,
-                    'is_preview' => (bool) $is_preview,
-                ]);
-
-                return response()->json([
-                    'uuid' => $env->uuid,
-                ])->setStatusCode(201);
-            }
+        if ($existingVariables->where('key', $key)->isNotEmpty()) {
+            return environmentVariableExistsResponse();
         }
+
+        try {
+            $env = $application->environment_variables()->create([
+                'key' => $request->key,
+                'value' => $request->value,
+                'is_preview' => $is_preview,
+                'is_literal' => $request->is_literal ?? false,
+                'is_multiline' => $request->is_multiline ?? false,
+                'is_shown_once' => $request->is_shown_once ?? false,
+                'is_runtime' => $request->is_runtime ?? true,
+                'is_buildtime' => $request->is_buildtime ?? true,
+                'comment' => $request->comment ?? null,
+                'resourceable_type' => get_class($application),
+                'resourceable_id' => $application->id,
+            ]);
+        } catch (UniqueConstraintViolationException) {
+            // Another request added the key after the check above.
+            return environmentVariableExistsResponse();
+        }
+
+        auditLog('api.application.env_created', [
+            'team_id' => $teamId,
+            'application_uuid' => $application->uuid,
+            'env_uuid' => $env->uuid,
+            'env_key' => $env->key,
+            'is_preview' => (bool) $is_preview,
+        ]);
+
+        return response()->json([
+            'uuid' => $env->uuid,
+        ])->setStatusCode(201);
     }
 
     #[OA\Delete(
@@ -4682,6 +4911,7 @@ class ApplicationsController extends Controller
                 response: 404,
                 ref: '#/components/responses/404',
             ),
+            new OA\Response(response: 429, description: 'Deployment queue is full.'),
         ]
     )]
     public function action_deploy(Request $request)
@@ -4712,13 +4942,14 @@ class ApplicationsController extends Controller
             is_api: true,
             no_questions_asked: $instant_deploy
         );
+        if ($result['status'] === 'queue_full') {
+            return response()->json(['message' => $result['message']], 429);
+        }
         if ($result['status'] === 'skipped') {
-            return response()->json(
-                [
-                    'message' => $result['message'],
-                ],
-                200
-            );
+            return response()->json([
+                'message' => $result['message'],
+                'deployment_uuid' => $result['deployment_uuid'],
+            ], 200);
         }
 
         auditLog('api.application.deployed', [
@@ -4882,6 +5113,7 @@ class ApplicationsController extends Controller
                 response: 404,
                 ref: '#/components/responses/404',
             ),
+            new OA\Response(response: 429, description: 'Deployment queue is full.'),
         ]
     )]
     public function action_restart(Request $request)
@@ -4909,9 +5141,13 @@ class ApplicationsController extends Controller
             restart_only: true,
             is_api: true,
         );
+        if ($result['status'] === 'queue_full') {
+            return response()->json(['message' => $result['message']], 429);
+        }
         if ($result['status'] === 'skipped') {
             return response()->json([
                 'message' => $result['message'],
+                'deployment_uuid' => $result['deployment_uuid'],
             ], 200);
         }
 
@@ -5071,6 +5307,125 @@ class ApplicationsController extends Controller
         return migrateResourceToDestination($request, $application, 'Application', $teamId);
     }
 
+    /**
+     * Find a Git source of the team, or a system-wide one, by UUID.
+     *
+     * @template TSource of GithubApp|GiteaApp
+     *
+     * @param  class-string<TSource>  $sourceClass
+     * @return TSource|null
+     */
+    private function teamSourceByUuid(string $sourceClass, string $uuid, int|string $teamId): GithubApp|GiteaApp|null
+    {
+        return $sourceClass::where('uuid', $uuid)
+            ->where(fn ($query) => $query->where('team_id', $teamId)->orWhere('is_system_wide', true))
+            ->first();
+    }
+
+    /**
+     * Find a GitHub App of the team and check that it can read the repository.
+     *
+     * @return array{source: GithubApp, repository: string, repository_project_id: mixed}|JsonResponse
+     */
+    private function githubAppRepository(string $githubAppUuid, string $gitRepository, int|string $teamId): array|JsonResponse
+    {
+        $githubApp = $this->teamSourceByUuid(GithubApp::class, $githubAppUuid, $teamId);
+        if (! $githubApp) {
+            return response()->json(['message' => 'Github App not found.'], 404);
+        }
+        $token = generateGithubInstallationToken($githubApp);
+        if (! $token) {
+            return response()->json(['message' => 'Failed to generate Github App token.'], 400);
+        }
+
+        $gitRepository = gitRepositorySlug($gitRepository);
+
+        // Use direct API call to verify repository access instead of loading all repositories
+        // This is much faster and avoids timeouts for GitHub Apps with many repositories
+        $response = Http::GitHub($githubApp->api_url, $token)
+            ->timeout(20)
+            ->retry(3, 200, isTransientGithubFailure(...), throw: false)
+            ->get("/repos/{$gitRepository}");
+
+        $rateLimitMessage = githubRateLimitMessage($response);
+        if ($rateLimitMessage !== null) {
+            return response()->json(['message' => $rateLimitMessage], 429);
+        }
+
+        if ($response->status() === 404 || $response->status() === 403) {
+            return response()->json(['message' => 'Repository not found or not accessible by the GitHub App.'], 404);
+        }
+
+        if (! $response->successful()) {
+            return response()->json(['message' => 'Failed to verify repository access: '.($response->json()['message'] ?? 'Unknown error')], 400);
+        }
+
+        return ['source' => $githubApp, 'repository' => $gitRepository, 'repository_project_id' => data_get($response->json(), 'id')];
+    }
+
+    /**
+     * Check that a connected Gitea App can read the repository.
+     *
+     * @return array{source: GiteaApp, repository: string, repository_project_id: mixed}|JsonResponse
+     */
+    private function giteaAppRepository(?GiteaApp $giteaApp, string $gitRepository): array|JsonResponse
+    {
+        if (! $giteaApp?->isConnected()) {
+            return response()->json(['message' => 'Gitea App not found.'], 404);
+        }
+
+        $repositoryPath = $this->giteaRepositoryPath($giteaApp, $gitRepository);
+        if ($repositoryPath === null) {
+            return response()->json([
+                'message' => 'Validation failed.',
+                'errors' => ['git_repository' => ['The git_repository must be owner/name or a repository URL on the Gitea instance of the source.']],
+            ], 422);
+        }
+
+        try {
+            refreshGiteaToken($giteaApp);
+        } catch (\RuntimeException $e) {
+            return response()->json(['message' => $e->getMessage()], 400);
+        }
+
+        $response = Http::Gitea($giteaApp->apiUrlBase(), $giteaApp->access_token)
+            ->timeout(20)
+            ->retry(3, 200, throw: false)
+            ->get('/repos/'.collect(explode('/', $repositoryPath))->map(fn (string $part) => rawurlencode($part))->implode('/'));
+
+        if ($response->status() === 404 || $response->status() === 403
+            || ($response->successful() && ! $giteaApp->allowsRepositoryOwner(data_get($response->json(), 'owner.login')))) {
+            return response()->json(['message' => 'Repository not found or not accessible by the Gitea App.'], 404);
+        }
+
+        if (! $response->successful()) {
+            return response()->json(['message' => 'Failed to verify repository access: '.data_get($response->json(), 'message', 'Unknown error')], 400);
+        }
+
+        return ['source' => $giteaApp, 'repository' => $repositoryPath, 'repository_project_id' => data_get($response->json(), 'id')];
+    }
+
+    /**
+     * Get owner/name from owner/name, or from an HTTPS or SSH URL on the Gitea instance of the source.
+     */
+    private function giteaRepositoryPath(GiteaApp $giteaApp, string $gitRepository): ?string
+    {
+        $repository = sshGitUrlToHttps($gitRepository) ?? $gitRepository;
+        if (str_contains($repository, '://')) {
+            if (strtolower((string) parse_url($repository, PHP_URL_HOST)) !== strtolower((string) parse_url($giteaApp->html_url, PHP_URL_HOST))) {
+                return null;
+            }
+            $repository = Str::chopStart((string) parse_url($repository, PHP_URL_PATH), rtrim((string) parse_url($giteaApp->html_url, PHP_URL_PATH), '/'));
+        }
+        $repository = str($repository)->trim('/')->replaceEnd('.git', '')->toString();
+
+        if (! preg_match('#^[\w.-]+/[\w.-]+$#', $repository) || array_intersect(explode('/', $repository), ['.', '..']) !== []) {
+            return null;
+        }
+
+        return $repository;
+    }
+
     private function validateDataApplications(Request $request, Server $server)
     {
         $teamId = getTeamIdFromToken();
@@ -5079,7 +5434,7 @@ class ApplicationsController extends Controller
             return response()->json([
                 'message' => 'Validation failed.',
                 'errors' => [
-                    'http_basic_auth_hash_algorithm' => 'Argon2id needs a server that runs the Caddy proxy, version 2.11 or newer.',
+                    'http_basic_auth_hash_algorithm' => ['Argon2id needs a server that runs the Caddy proxy, version 2.11 or newer.'],
                 ],
             ], 422);
         }
@@ -5098,7 +5453,7 @@ class ApplicationsController extends Controller
                     return response()->json([
                         'message' => 'Validation failed.',
                         'errors' => [
-                            'ports_mappings' => 'Each host IP, port, and protocol can only be used once.',
+                            'ports_mappings' => ['Each host IP, port, and protocol can only be used once.'],
                         ],
                     ], 422);
                 }
@@ -5111,7 +5466,7 @@ class ApplicationsController extends Controller
                 return response()->json([
                     'message' => 'Validation failed.',
                     'errors' => [
-                        'custom_labels' => 'The custom_labels should be base64 encoded.',
+                        'custom_labels' => ['The custom_labels should be base64 encoded.'],
                     ],
                 ], 422);
             }
@@ -5120,7 +5475,7 @@ class ApplicationsController extends Controller
                 return response()->json([
                     'message' => 'Validation failed.',
                     'errors' => [
-                        'custom_labels' => 'The custom_labels should be base64 encoded.',
+                        'custom_labels' => ['The custom_labels should be base64 encoded.'],
                     ],
                 ], 422);
             }
@@ -5143,7 +5498,7 @@ class ApplicationsController extends Controller
             if (isset($result['error'])) {
                 return response()->json([
                     'message' => 'Validation failed.',
-                    'errors' => ['domains' => $result['error']],
+                    'errors' => ['domains' => [$result['error']]],
                 ], 422);
             }
 
@@ -5213,7 +5568,7 @@ class ApplicationsController extends Controller
 
         if (! $application) {
             return response()->json([
-                'message' => 'Application not found',
+                'message' => 'Application not found.',
             ], 404);
         }
 
@@ -5318,7 +5673,7 @@ class ApplicationsController extends Controller
 
         if (! $application) {
             return response()->json([
-                'message' => 'Application not found',
+                'message' => 'Application not found.',
             ], 404);
         }
 
@@ -5331,9 +5686,9 @@ class ApplicationsController extends Controller
             'is_preview_suffix_enabled' => 'boolean',
             'is_read_only' => 'boolean',
             'name' => ['string', 'regex:'.ValidationPatterns::VOLUME_NAME_PATTERN],
-            'mount_path' => ['string', ...($application->build_pack !== 'dockercompose' ? ['not_regex:/:/'] : [])],
+            'mount_path' => $request->type === 'persistent' ? ValidationPatterns::volumeMountPathRules() : ['string', ...($application->build_pack !== 'dockercompose' ? ['not_regex:/:/'] : [])],
             'content' => 'string|nullable',
-        ]);
+        ], ValidationPatterns::volumeMountPathMessages());
 
         $allAllowedFields = ['uuid', 'id', 'type', 'is_preview_suffix_enabled', 'is_read_only', 'name', 'mount_path', 'content'];
         $extraFields = array_diff(array_keys($request->all()), $allAllowedFields);
@@ -5357,7 +5712,7 @@ class ApplicationsController extends Controller
         if (! $storageUuid && ! $storageId) {
             return response()->json([
                 'message' => 'Validation failed.',
-                'errors' => ['uuid' => 'Either uuid or id is required.'],
+                'errors' => ['uuid' => ['Either uuid or id is required.']],
             ], 422);
         }
 
@@ -5423,6 +5778,12 @@ class ApplicationsController extends Controller
             if ($request->type === 'persistent') {
                 if ($request->has('name')) {
                     $storage->name = $request->name;
+                    if ($storage->hasDuplicateName()) {
+                        return response()->json([
+                            'message' => 'Validation failed.',
+                            'errors' => ['name' => ['The name is in use by another storage of this resource.']],
+                        ], 422);
+                    }
                 }
                 if ($request->has('mount_path')) {
                     $storage->mount_path = $request->mount_path;
@@ -5530,13 +5891,13 @@ class ApplicationsController extends Controller
         $validator = customApiValidator($request->all(), [
             'type' => 'required|string|in:persistent,file',
             'name' => ['string', 'regex:'.ValidationPatterns::VOLUME_NAME_PATTERN],
-            'mount_path' => ['required', 'string', ...($application->build_pack !== 'dockercompose' ? ['not_regex:/:/'] : [])],
+            'mount_path' => $request->type === 'persistent' ? ['required', ...ValidationPatterns::volumeMountPathRules()] : ['required', 'string', ...($application->build_pack !== 'dockercompose' ? ['not_regex:/:/'] : [])],
             'content' => 'string|nullable',
             'is_directory' => 'boolean',
             'is_host_file' => 'boolean',
             'is_read_only' => 'boolean',
             'fs_path' => 'string',
-        ]);
+        ], ValidationPatterns::volumeMountPathMessages());
 
         $allAllowedFields = ['type', 'name', 'mount_path', 'content', 'is_directory', 'is_host_file', 'is_read_only', 'fs_path'];
         $extraFields = array_diff(array_keys($request->all()), $allAllowedFields);
@@ -5562,7 +5923,7 @@ class ApplicationsController extends Controller
             if (! $request->name) {
                 return response()->json([
                     'message' => 'Validation failed.',
-                    'errors' => ['name' => 'The name field is required for persistent storages.'],
+                    'errors' => ['name' => ['The name field is required for persistent storages.']],
                 ], 422);
             }
 
@@ -5579,13 +5940,20 @@ class ApplicationsController extends Controller
                 return response()->json(['message' => $reason], 422);
             }
 
-            $storage = LocalPersistentVolume::create([
+            $storage = new LocalPersistentVolume([
                 'name' => $application->uuid.'-'.$request->name,
                 'mount_path' => $request->mount_path,
                 'is_read_only' => $request->boolean('is_read_only'),
                 'resource_id' => $application->id,
                 'resource_type' => $application->getMorphClass(),
             ]);
+            if ($storage->hasDuplicateName()) {
+                return response()->json([
+                    'message' => 'Validation failed.',
+                    'errors' => ['name' => ['The name is in use by another storage of this resource.']],
+                ], 422);
+            }
+            $storage->save();
 
             return response()->json($storage, 201);
         }
@@ -5606,7 +5974,7 @@ class ApplicationsController extends Controller
         if ($isDirectory && $isHostFile) {
             return response()->json([
                 'message' => 'Validation failed.',
-                'errors' => ['is_host_file' => 'Host file mounts cannot also be directory mounts.'],
+                'errors' => ['is_host_file' => ['Host file mounts cannot also be directory mounts.']],
             ], 422);
         }
 
@@ -5614,7 +5982,7 @@ class ApplicationsController extends Controller
             if (! $request->fs_path) {
                 return response()->json([
                     'message' => 'Validation failed.',
-                    'errors' => ['fs_path' => 'The fs_path field is required for directory mounts.'],
+                    'errors' => ['fs_path' => ['The fs_path field is required for directory mounts.']],
                 ], 422);
             }
 
@@ -5634,7 +6002,7 @@ class ApplicationsController extends Controller
             } catch (\Throwable $e) {
                 return response()->json([
                     'message' => 'Validation failed.',
-                    'errors' => ['fs_path' => $e->getMessage()],
+                    'errors' => ['fs_path' => [$e->getMessage()]],
                 ], 422);
             }
 
@@ -5650,14 +6018,14 @@ class ApplicationsController extends Controller
             if (! $request->fs_path) {
                 return response()->json([
                     'message' => 'Validation failed.',
-                    'errors' => ['fs_path' => 'The fs_path field is required for host file mounts.'],
+                    'errors' => ['fs_path' => ['The fs_path field is required for host file mounts.']],
                 ], 422);
             }
 
             if ($request->filled('content')) {
                 return response()->json([
                     'message' => 'Validation failed.',
-                    'errors' => ['content' => 'Content is not valid for host file mounts.'],
+                    'errors' => ['content' => ['Content is not valid for host file mounts.']],
                 ], 422);
             }
 
@@ -5667,7 +6035,7 @@ class ApplicationsController extends Controller
             } catch (\Throwable $e) {
                 return response()->json([
                     'message' => 'Validation failed.',
-                    'errors' => ['mount_path' => $e->getMessage()],
+                    'errors' => ['mount_path' => [$e->getMessage()]],
                 ], 422);
             }
 
@@ -5687,7 +6055,7 @@ class ApplicationsController extends Controller
             } catch (\Throwable $e) {
                 return response()->json([
                     'message' => 'Validation failed.',
-                    'errors' => ['mount_path' => $e->getMessage()],
+                    'errors' => ['mount_path' => [$e->getMessage()]],
                 ], 422);
             }
 
@@ -5709,7 +6077,7 @@ class ApplicationsController extends Controller
             } catch (\Throwable $e) {
                 return response()->json([
                     'message' => 'Validation failed.',
-                    'errors' => [$request->filled('fs_path') ? 'fs_path' : 'mount_path' => $e->getMessage()],
+                    'errors' => [$request->filled('fs_path') ? 'fs_path' : 'mount_path' => [$e->getMessage()]],
                 ], 422);
             }
 
@@ -6103,9 +6471,9 @@ class ApplicationsController extends Controller
 
         $validator = customApiValidator($request->all(), [
             'destination_uuid' => 'required|string',
-            'name' => 'string|max:255|nullable',
+            'name' => ValidationPatterns::nameRules(required: false),
             'clone_volumes' => 'boolean',
-        ]);
+        ], ValidationPatterns::combinedMessages());
         $allowedFields = ['destination_uuid', 'name', 'clone_volumes'];
         $extraFields = array_diff(array_keys($request->all()), $allowedFields);
         if ($validator->fails() || ! empty($extraFields)) {
@@ -6138,6 +6506,7 @@ class ApplicationsController extends Controller
         if (! $destination || ! $destination->server?->canHostResources()) {
             return response()->json(['message' => 'Destination not found.'], 404);
         }
+        $this->authorize('placeResource', $destination->server);
 
         $overrides = ['uuid' => new_public_id()];
         if ($request->filled('name')) {
@@ -6239,7 +6608,7 @@ class ApplicationsController extends Controller
             content: new OA\JsonContent(
                 required: ['commit'],
                 properties: [
-                    new OA\Property(property: 'commit', type: 'string', description: 'Image tag / commit to roll back to.'),
+                    new OA\Property(property: 'commit', type: 'string', description: 'Image tag / commit to roll back to. Must be a tag from the rollback images list or the commit of a successful production deployment.'),
                 ]
             )
         ),
@@ -6302,6 +6671,13 @@ class ApplicationsController extends Controller
             return response()->json([
                 'message' => 'Validation failed.',
                 'errors' => ['commit' => [$e->getMessage()]],
+            ], 422);
+        }
+
+        if (! GetRollbackImages::allowsRollbackTo($application, $commit)) {
+            return response()->json([
+                'message' => 'Validation failed.',
+                'errors' => ['commit' => ['The commit is not a rollback image or a successful deployment of this application.']],
             ], 422);
         }
 
@@ -6452,6 +6828,7 @@ class ApplicationsController extends Controller
         if (! $destination || ! $destination->server?->canHostResources()) {
             return response()->json(['message' => 'Destination not found.'], 404);
         }
+        $this->authorize('placeResource', $destination->server);
 
         if ($application->destination_id === $destination->id && $application->destination_type === $destination->getMorphClass()) {
             return response()->json(['message' => 'Destination is already the primary destination.'], 422);

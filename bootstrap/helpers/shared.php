@@ -39,6 +39,10 @@ use App\Models\StandaloneSqlite;
 use App\Models\SwarmDocker;
 use App\Models\Team;
 use App\Models\User;
+use App\Services\Dns\CloudflareDnsProvider;
+use App\Services\Dns\DnsRecord;
+use App\Services\Dns\DnsResolver;
+use App\Services\Dns\ServerDnsAddresses;
 use App\Services\Security\SensitiveDataRedactor;
 use App\Support\DnsRecordHints;
 use Carbon\CarbonImmutable;
@@ -51,6 +55,7 @@ use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\File;
+use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Process;
@@ -60,6 +65,7 @@ use Illuminate\Support\Facades\Route;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Support\Str;
 use Illuminate\Support\Stringable;
+use Illuminate\Validation\ValidationException;
 use Laravel\Horizon\Contracts\JobRepository;
 use Lcobucci\JWT\Encoding\ChainedFormatter;
 use Lcobucci\JWT\Encoding\JoseEncoder;
@@ -72,15 +78,32 @@ use Nubs\RandomNameGenerator\Alliteration;
 use phpseclib3\Crypt\EC;
 use phpseclib3\Crypt\RSA;
 use Poliander\Cron\CronExpression;
-use PurplePixie\PhpDns\DNSQuery;
-use PurplePixie\PhpDns\DNSResult;
-use PurplePixie\PhpDns\DNSTypes;
 use Spatie\Url\Url;
 use Symfony\Component\Yaml\Yaml;
 
 function base_configuration_dir(): string
 {
     return '/data/coolify';
+}
+
+/**
+ * Closes the Coolify data directory of a server to other users, as install.sh does on the Coolify host. Coolify writes
+ * secrets (compose files, .env files, backups) under it with the default umask (0644). The mode is not recursive,
+ * so the files and bind mount sources in it keep their modes. A failure (read-only or root-squashed mount) does not stop
+ * the caller: the next command that creates a directory in it reports a real problem. A server with a non-root SSH user gets no change: the
+ * sudo parser already closes each directory that Coolify creates there. Coolify runs every command on such a server
+ * with sudo (backup downloads too), so a directory that root closed before a change of the SSH user stays usable.
+ *
+ * @return list<string>
+ */
+function closeDataDirectoryCommands(Server $server): array
+{
+    if ($server->isNonRoot()) {
+        return [];
+    }
+    $directory = base_configuration_dir();
+
+    return ["mkdir -p {$directory} && chmod 700 {$directory} || true"];
 }
 function application_configuration_dir(): string
 {
@@ -606,6 +629,8 @@ function find_resource_destination_for_current_team(?string $uuid): StandaloneDo
         return null;
     }
 
+    Gate::authorize('placeResource', $destination->server);
+
     return $destination;
 }
 
@@ -742,10 +767,13 @@ function generate_random_name(?string $cuid = null): string
 
     return Str::kebab("{$generator->getName()}-$cuid");
 }
-function generateSSHKey(string $type = 'rsa')
+/**
+ * RSA keys get 4096 bits: GitHub rejects new RSA SSH keys smaller than 3072 bits, and phpseclib makes 2048-bit keys by default.
+ */
+function generateSSHKey(string $type = 'ed25519')
 {
     if ($type === 'rsa') {
-        $key = RSA::createKey();
+        $key = RSA::createKey(4096);
 
         return [
             'private' => $key->toString('PKCS1'),
@@ -1129,6 +1157,18 @@ function webhooks_queue(): string
     return isCloud() ? 'webhooks' : 'high';
 }
 
+/**
+ * Resolve the queue for PushServerUpdateJob, which processes Sentinel pushes.
+ *
+ * On cloud these jobs run on a dedicated `sentinel` queue, so a burst of pushes from many
+ * servers cannot use the workers of the other queues. Self-hosted returns null, so the jobs
+ * stay on the default queue of the connection, as before.
+ */
+function sentinel_queue(): ?string
+{
+    return isCloud() ? 'sentinel' : null;
+}
+
 function translate_cron_expression($expression_to_validate): string
 {
     if (isset(VALID_CRON_STRINGS[$expression_to_validate])) {
@@ -1239,10 +1279,11 @@ function parseEnvFormatToArray($env_file_contents)
                     // Found whitespace followed by #, extract comment
                     $remainder = substr($value_and_comment, $matches[0][1]);
                     $value = substr($value_and_comment, 0, $matches[0][1]);
-                    $value = rtrim($value);
                 } else {
                     $value = $value_and_comment;
                 }
+                // Like a .env file, an unquoted value loses its edge whitespace. Quotes keep it.
+                $value = trim($value);
             }
 
             // Extract comment from remainder (if any)
@@ -1282,7 +1323,7 @@ function formatEnvValueForDevView(?string $value): ?string
         return null;
     }
 
-    $needsQuotes = str_starts_with($value, '"') || str_starts_with($value, "'") || preg_match('/\s#/', $value) === 1;
+    $needsQuotes = str_starts_with($value, '"') || str_starts_with($value, "'") || preg_match('/\s#/', $value) === 1 || $value !== trim($value);
     if (! $needsQuotes) {
         return $value;
     }
@@ -1459,7 +1500,48 @@ function extractYamlEnvironmentComments(string $rawYaml): array
         }
     }
 
-    return $comments;
+    return withoutCommentsInsideYamlValues($comments, $rawYaml);
+}
+
+/**
+ * Drops each comment that the YAML parser reads as a part of a value. The line scanner can mistake the text of a
+ * multi-line or quoted value for a comment, and comments are shown where values are hidden.
+ *
+ * @param  array<string, string>  $comments
+ * @return array<string, string>
+ */
+function withoutCommentsInsideYamlValues(array $comments, string $rawYaml): array
+{
+    if ($comments === []) {
+        return $comments;
+    }
+
+    try {
+        $decoded = Yaml::parse($rawYaml);
+    } catch (Throwable) {
+        return [];
+    }
+
+    $values = [];
+    $budget = 100_000;
+    $collect = function (mixed $node) use (&$collect, &$values, &$budget): void {
+        if (--$budget < 0) {
+            return;
+        }
+        if (is_string($node)) {
+            $values[] = $node;
+        } elseif (is_array($node)) {
+            array_walk($node, fn ($value) => $collect($value));
+        }
+    };
+    $collect($decoded);
+    if ($budget < 0) {
+        return [];
+    }
+    $text = implode("\n", $values);
+
+    // The scanner can keep the closing quote of a value at the end of the comment.
+    return array_filter($comments, fn (string $comment): bool => preg_match('/#\s*'.preg_quote(rtrim($comment, "\"' \t"), '/').'/u', $text) !== 1);
 }
 
 /**
@@ -1528,6 +1610,11 @@ function extractCommentAfterValue(string $valueAndComment): ?string
         return $comment !== '' ? $comment : null;
     }
 
+    // An anchor or a tag comes before the value: `&name "value"`, `!!str value`.
+    if (($firstChar === '&' || $firstChar === '!') && preg_match('/^[&!]\S*\s+(.*)$/s', $valueAndComment, $matches)) {
+        return extractCommentAfterValue($matches[1]);
+    }
+
     // Handle double-quoted value
     if ($firstChar === '"') {
         // Find closing quote (handle escaped quotes)
@@ -1554,10 +1641,9 @@ function extractCommentAfterValue(string $valueAndComment): ?string
 
     // Handle single-quoted value
     if ($firstChar === "'") {
-        // Find closing quote (single quotes don't have escapes in YAML)
-        $closingPos = strpos($valueAndComment, "'", 1);
-        if ($closingPos !== false) {
-            $remainder = substr($valueAndComment, $closingPos + 1);
+        // Find the closing quote; '' is an escaped quote inside single quotes
+        if (preg_match("/^'(?:[^']|'')*'/", $valueAndComment, $matches)) {
+            $remainder = substr($valueAndComment, strlen($matches[0]));
 
             return extractCommentFromRemainder($remainder);
         }
@@ -1670,12 +1756,26 @@ function resolveHostToIp(string $host): string
 
 function service_templates_cache_key(): string
 {
-    return (string) config('constants.services.cache_key', 'coolify:service-templates-bundle');
+    return config('constants.services.cache_key', 'coolify:service-templates-bundle').':'.service_templates_cdn_url();
 }
 
 function service_templates_path(): string
 {
     return base_path('templates/'.config('constants.services.file_name'));
+}
+
+function service_templates_cdn_url(): ?string
+{
+    $version = config('constants.coolify.version');
+    $url = config('constants.services.official');
+
+    return match (true) {
+        isDev() => null,
+        preg_match('/^\d+\.\d+\.\d+$/', $version) === 1 => $url,
+        preg_match('/^\d+\.\d+\.\d+-(beta|rc)\.\d+$/', $version) === 1 => dirname($url).'/preview/'.basename($url),
+        preg_match('/^\d+\.\d+\.\d+-(alpha\.\d+|(alpha|beta|rc)\.\d+\.\d{8}\.\d+)$/', $version) === 1 => dirname($url).'/nightly/'.basename($url),
+        default => null,
+    };
 }
 
 /**
@@ -1729,12 +1829,12 @@ function get_service_templates_fetched_at(): ?CarbonImmutable
 
 function get_service_templates(bool $force = false): Collection
 {
-    if ($force) {
+    if ($force && service_templates_cdn_url()) {
         try {
             $response = Http::retry(3, 1000, throw: false)
                 ->timeout(60)
                 ->connectTimeout(10)
-                ->get(config('constants.services.official'));
+                ->get(service_templates_cdn_url());
             if ($response->failed()) {
                 return collect([]);
             }
@@ -1813,11 +1913,17 @@ function getResourceByUuid(string $uuid, ?int $teamId = null)
 
     return null;
 }
+/**
+ * Finds a standalone database of the team for the API and MCP. The instance database (coolify-db) is never returned.
+ */
 function queryDatabaseByUuidWithinTeam(string $uuid, string $teamId)
 {
     foreach (STANDALONE_DATABASE_MODELS as $modelClass) {
         $database = $modelClass::whereUuid($uuid)->first();
-        if ($database && $database->team()->id == $teamId) {
+        if ($database instanceof StandalonePostgresql && $database->isInstanceDatabase()) {
+            return null;
+        }
+        if ($database && $database->team()?->id == $teamId) {
             return $database->unsetRelation('environment');
         }
     }
@@ -2098,6 +2204,80 @@ function legacyReplaceLocalSource(Stringable $source, Stringable $replacedWith):
 }
 
 /**
+ * The saved file storage of a Compose bind. Sibling binds can mount different host paths to the same
+ * container path, so the storage must match the host path too. A storage of a short-syntax source with
+ * `${VAR:-default}` can keep the default path (keepSavedComposeBindSource()), and an older storage can
+ * keep the path with a preview suffix. A long-form `type: bind` source needs no local-path prefix.
+ */
+function findLocalFileVolumeConfig(
+    Application|ServiceApplication|ServiceDatabase $resource,
+    Stringable $source,
+    Stringable $target,
+    ?string $volume = null,
+    bool $isLongFormBind = false,
+): ?LocalFileVolume {
+    if ($resource instanceof Application) {
+        $mainDirectory = str(base_configuration_dir()."/applications/{$resource->uuid}");
+    } else {
+        $service = $resource->service;
+        if (! $service) {
+            return null;
+        }
+
+        $baseDirectory = (int) $service->compose_parsing_version >= 4 ? 'services' : 'applications';
+        $mainDirectory = str(base_configuration_dir()."/{$baseDirectory}/{$service->uuid}");
+    }
+
+    $sources = [$source];
+    if ($volume !== null && str_contains($volume, '${')) {
+        try {
+            $defaultSource = parseDockerVolumeString($volume)['source'];
+            if ($defaultSource !== null && $defaultSource->value() !== $source->value()) {
+                $sources[] = $defaultSource;
+            }
+        } catch (Exception) {
+        }
+    }
+
+    $storages = $resource->fileStorages()->where('mount_path', $target->value())->get();
+    foreach ($sources as $candidate) {
+        if (! $isLongFormBind && ! sourceIsLocal($candidate)) {
+            continue;
+        }
+        $found = $storages->first(function (LocalFileVolume $storage) use ($candidate, $mainDirectory): bool {
+            $expectedSource = resolveComposeBindSource($candidate, $mainDirectory, $storage->fs_path)->value();
+
+            return $storage->fs_path === $expectedSource
+                || preg_match('/^'.preg_quote($expectedSource, '/').'-pr-\d+$/', $storage->fs_path) === 1;
+        });
+        if ($found) {
+            return $found;
+        }
+    }
+
+    return null;
+}
+
+/**
+ * Finds the file storage of a mount whose host path changed in the Compose file, so the storage keeps its
+ * content at the new path. It takes a storage only when it is the one storage at the mount path that no
+ * volume of the Compose file uses, so a sibling mount never takes the storage of another mount.
+ */
+function findRenamedComposeFileStorage(
+    Application|ServiceApplication|ServiceDatabase $resource,
+    Application|Service $composeResource,
+    Stringable $target,
+): ?LocalFileVolume {
+    $unusedStorages = $resource->fileStorages()
+        ->where('mount_path', $target->value())
+        ->where('is_host_file', false)
+        ->get()
+        ->reject(fn (LocalFileVolume $storage): bool => $storage->isUsedInCompose($composeResource));
+
+    return $unusedStorages->count() === 1 ? $unusedStorages->first() : null;
+}
+
+/**
  * The host path of a local Compose bind source. A mount whose storage row already has the legacy path
  * (also with a preview suffix) keeps it, because its data is there.
  *
@@ -2198,7 +2378,11 @@ function parseEnvVariable(Str|string $value)
         'port' => $port,
     ];
 }
-function generateEnvValue(string $command, Service|Application|null $service = null)
+/**
+ * @param  bool  $forPreview  The value is for the preview variables of an application. A Supabase key is then signed
+ *                            with the preview `SERVICE_PASSWORD_JWT`, so the production secret never signs a preview key.
+ */
+function generateEnvValue(string $command, Service|Application|null $service = null, bool $forPreview = false)
 {
     switch ($command) {
         case 'PASSWORD':
@@ -2251,7 +2435,7 @@ function generateEnvValue(string $command, Service|Application|null $service = n
             $generatedValue = Str::lower(Str::random(16));
             break;
         case 'SUPABASEANON':
-            $signingKey = $service->environment_variables()->where('key', 'SERVICE_PASSWORD_JWT')->first();
+            $signingKey = ($forPreview && $service instanceof Application ? $service->environment_variables_preview() : $service->environment_variables())->where('key', 'SERVICE_PASSWORD_JWT')->first();
             if (is_null($signingKey)) {
                 return;
             } else {
@@ -2271,7 +2455,7 @@ function generateEnvValue(string $command, Service|Application|null $service = n
             $generatedValue = $token->toString();
             break;
         case 'SUPABASESERVICE':
-            $signingKey = $service->environment_variables()->where('key', 'SERVICE_PASSWORD_JWT')->first();
+            $signingKey = ($forPreview && $service instanceof Application ? $service->environment_variables_preview() : $service->environment_variables())->where('key', 'SERVICE_PASSWORD_JWT')->first();
             if (is_null($signingKey)) {
                 return;
             } else {
@@ -2411,26 +2595,12 @@ function resolveServerIpAddress(?string $ipOrHost): array
 }
 
 /**
- * Preferred server address for DNS validation: public instance IPs for localhost,
+ * Preferred server address for DNS validation: the public IPs of the server (instance settings for localhost),
  * otherwise the server IP/hostname resolved to a real IP when possible.
  */
 function serverDnsTargetIp(Server $server): ?string
 {
-    $settings = instanceSettings();
-
-    if ($server->id === 0) {
-        $configured = data_get($settings, 'public_ipv4')
-            ?: data_get($settings, 'public_ipv6')
-            ?: $server->ip;
-    } else {
-        $configured = $server->ip;
-    }
-
-    $resolved = resolveServerIpAddress(is_string($configured) ? $configured : null);
-
-    // Prefer resolved IP; fall back to configured value so existing hostname-based
-    // comparisons still have something to show if DNS resolution fails.
-    return $resolved['ip'] ?? $resolved['configured'];
+    return ServerDnsAddresses::forServer($server)->address;
 }
 
 /**
@@ -2512,19 +2682,19 @@ function validateDNSEntry(string $fqdn, Server $server)
     $dns_servers = str($dns_servers)->explode(',');
     $ip = serverDnsTargetIp($server);
     $found_matching_ip = false;
-    $type = dnsRecordTypeForIp($ip) === 'AAAA' ? DNSTypes::NAME_AAAA : DNSTypes::NAME_A;
+    $type = dnsRecordTypeForIp($ip) === 'AAAA' ? DnsResolver::TYPE_AAAA : DnsResolver::TYPE_A;
     foreach ($dns_servers as $dns_server) {
         try {
             $results = queryDnsServer($dns_server, $host, $type);
             if ($results !== false) {
                 foreach ($results as $result) {
                     if ($result->getType() == $type) {
-                        if (isCloudflareIp($result->getData())) {
+                        if ($ip && DnsRecordHints::sameAddress($result->getData(), $ip)) {
                             $found_matching_ip = true;
                             break 2;
                         }
-                        if ($ip && DnsRecordHints::sameAddress($result->getData(), $ip)) {
-                            $found_matching_ip = true;
+                        if (isCloudflareIp($result->getData())) {
+                            $found_matching_ip = ! app(CloudflareDnsProvider::class)->sendsHostnameToAnotherServer($server, $host, $ip);
                             break 2;
                         }
                     }
@@ -2537,9 +2707,9 @@ function validateDNSEntry(string $fqdn, Server $server)
     return $found_matching_ip;
 }
 
-function createDnsQuery(string $dnsServer, int $timeout = 5, bool $udp = true): DNSQuery
+function createDnsQuery(string $dnsServer, int $timeout = 5, bool $udp = true): DnsResolver
 {
-    return app()->make(DNSQuery::class, [
+    return app()->make(DnsResolver::class, [
         'server' => formatHostForUrl($dnsServer),
         'port' => 53,
         'timeout' => $timeout,
@@ -2552,7 +2722,7 @@ function createDnsQuery(string $dnsServer, int $timeout = 5, bool $udp = true): 
  * retry over TCP: resolvers such as 1.1.1.1 can truncate even small answers, and the
  * records would otherwise be silently dropped.
  *
- * @return iterable<int, DNSResult>|false
+ * @return iterable<int, DnsRecord>|false
  */
 function queryDnsServer(string $dnsServer, string $host, string $type, int $timeout = 5): iterable|false
 {
@@ -2703,11 +2873,17 @@ function checkIPAgainstAllowlist($ip, $allowlist)
 
         // Check if it's a CIDR notation
         if (str_contains($allowed, '/')) {
-            [$subnet, $mask] = explode('/', $allowed);
+            [$subnet, $mask] = explode('/', $allowed, 2);
 
             // Special case: 0.0.0.0 with any subnet means allow all
             if ($subnet === '0.0.0.0') {
                 return true;
+            }
+
+            // An empty or non-integer mask must not become /0, which matches every address
+            $mask = trim($mask);
+            if (! ctype_digit($mask)) {
+                continue;
             }
 
             $mask = (int) $mask;
@@ -3457,12 +3633,13 @@ function parseDockerComposeFile(Service|Application $resource, bool $isNew = fal
                                 }
                                 $savedService->save();
                             }
-                            EnvironmentVariable::create([
-                                'key' => $key,
-                                'value' => $fqdn,
+                            EnvironmentVariable::firstOrCreate([
+                                'key' => $key->value(),
                                 'resourceable_type' => get_class($resource),
                                 'resourceable_id' => $resource->id,
                                 'is_preview' => false,
+                            ], [
+                                'value' => $fqdn,
                                 'comment' => $envComments[$originalKey] ?? null,
                             ]);
                         }
@@ -4456,7 +4633,7 @@ function parseDockerComposeFile(Service|Application $resource, bool $isNew = fal
                         }
                         $noindexDomains = $pull_request_id !== 0 ? $fqdns : $resource->noindexDomains();
                         $shouldGenerateLabelsExactly = $server->settings->generate_exact_labels;
-                        $composeRedirect = data_get($domains, "$serviceName.redirect");
+                        $composeRedirect = data_get($domains, [$serviceName, 'redirect']);
                         $redirectDirection = in_array($composeRedirect, ['www', 'non-www', 'both'], true)
                             ? $composeRedirect
                             : 'both';
@@ -4620,8 +4797,10 @@ function generate_fluentd_configuration(): array
             'fluentd-address' => 'tcp://127.0.0.1:24224',
             'fluentd-async' => 'true',
             'fluentd-sub-second-precision' => 'true',
-            // env vars are used in the LogDrain configurations
+            // The env vars exist only when the resource includes the Coolify default variables.
             'env' => 'COOLIFY_APP_NAME,COOLIFY_PROJECT_NAME,COOLIFY_SERVER_IP,COOLIFY_ENVIRONMENT_NAME',
+            // Every Coolify container has these labels. Docker skips a label that a container does not have.
+            'labels' => 'coolify.projectName,coolify.environmentName,coolify.resourceName,coolify.serviceName',
         ],
     ];
 }
@@ -4942,6 +5121,8 @@ function defaultNginxConfiguration(string $type = 'static'): string
     if ($type === 'spa') {
         return <<<'NGINX'
 server {
+    absolute_redirect off;
+
     location / {
         root /usr/share/nginx/html;
         index index.html;
@@ -4966,10 +5147,12 @@ NGINX;
     } else {
         return <<<'NGINX'
 server {
+    absolute_redirect off;
+
     location / {
         root /usr/share/nginx/html;
         index index.html index.htm;
-        try_files $uri $uri.html $uri/index.html $uri/index.htm $uri/ =404;
+        try_files $uri $uri.html $uri/ =404;
     }
 
     # Handle 404 errors
@@ -5125,36 +5308,140 @@ function getJobStatus(?string $jobId = null)
     return $jobFound->first()->status;
 }
 
-function parseDockerfileInterval(string $something)
+/**
+ * Find the HEALTHCHECK instruction that applies to the image built from the Dockerfile.
+ *
+ * Docker builds the target stage, or the last stage when no target is set. A stage keeps the
+ * HEALTHCHECK of an earlier stage that it starts FROM, and the last HEALTHCHECK of a stage wins.
+ * Returns null when no HEALTHCHECK applies or when it is HEALTHCHECK NONE.
+ */
+function dockerfileHealthcheckInstruction(?string $dockerfile, ?string $target = null): ?string
 {
-    $value = preg_replace('/[^0-9]/', '', $something);
-    $unit = preg_replace('/[0-9]/', '', $something);
-
-    // Default to seconds if no unit specified
-    $unit = $unit ?: 's';
-
-    // Convert to seconds based on unit
-    $seconds = (int) $value;
-    switch ($unit) {
-        case 'ns':
-            $seconds = (int) ($value / 1000000000);
-            break;
-        case 'us':
-        case 'µs':
-            $seconds = (int) ($value / 1000000);
-            break;
-        case 'ms':
-            $seconds = (int) ($value / 1000);
-            break;
-        case 'm':
-            $seconds = (int) ($value * 60);
-            break;
-        case 'h':
-            $seconds = (int) ($value * 3600);
-            break;
+    $dockerfile = (string) $dockerfile;
+    // The "# escape=`" parser directive (Windows Dockerfiles) is valid only in the comment lines at the top of the file.
+    $escape = preg_match('/\A(?:[ \t]*#[ \t]*[a-z]+[ \t]*=[^\r\n]*\R)*?[ \t]*#[ \t]*escape[ \t]*=[ \t]*([\\\\`])[ \t]*$/im', $dockerfile, $directive)
+        ? $directive[1]
+        : '\\';
+    $instructions = [];
+    $current = '';
+    foreach (preg_split('/\R/', $dockerfile) as $line) {
+        $line = trim($line);
+        if ($line === '' || str_starts_with($line, '#')) {
+            continue;
+        }
+        $continues = str_ends_with($line, $escape);
+        $current = trim($current.' '.($continues ? substr($line, 0, -1) : $line));
+        if (! $continues) {
+            $instructions[] = $current;
+            $current = '';
+        }
+    }
+    if ($current !== '') {
+        $instructions[] = $current;
     }
 
-    return $seconds;
+    /** @var array<int, array{name: ?string, parent: string, healthcheck: ?string}> $stages */
+    $stages = [];
+    foreach ($instructions as $instruction) {
+        if (preg_match('/^FROM\s+(?:--\S+\s+)*(\S+)(?:\s+AS\s+(\S+))?/i', $instruction, $matches)) {
+            $stages[] = [
+                'name' => isset($matches[2]) ? strtolower($matches[2]) : null,
+                'parent' => strtolower($matches[1]),
+                'healthcheck' => null,
+            ];
+        } elseif ($stages !== [] && preg_match('/^HEALTHCHECK(\s|$)/i', $instruction)) {
+            $stages[array_key_last($stages)]['healthcheck'] = $instruction;
+        }
+    }
+    if ($stages === []) {
+        return null;
+    }
+
+    $target = filled($target) ? strtolower(trim($target)) : null;
+    $index = $target === null ? array_key_last($stages) : null;
+    foreach ($stages as $i => $stage) {
+        if ($target !== null && $stage['name'] === $target) {
+            $index = $i;
+        }
+    }
+
+    while ($index !== null) {
+        $stage = $stages[$index];
+        if ($stage['healthcheck'] !== null) {
+            return preg_match('/^HEALTHCHECK(?:\s+--\S+)*\s+NONE$/i', $stage['healthcheck']) ? null : $stage['healthcheck'];
+        }
+        $parentIndex = null;
+        foreach ($stages as $i => $candidate) {
+            if ($i < $index && $candidate['name'] === $stage['parent']) {
+                $parentIndex = $i;
+            }
+        }
+        $index = $parentIndex;
+    }
+
+    return null;
+}
+
+/**
+ * Read the options of a HEALTHCHECK instruction like Docker does: only the --name=value flags before CMD count.
+ * An option is null when it is missing or not valid. Docker uses its default for a zero interval, timeout, or retries
+ * (30s, 30s, 3), so those are returned instead of 0.
+ *
+ * @return array{interval: ?int, timeout: ?int, start_period: ?int, retries: ?int}
+ */
+function dockerfileHealthcheckOptions(string $instruction): array
+{
+    preg_match('/^HEALTHCHECK((?:\s+--[a-z-]+=(?:"[^"]*"|\'[^\']*\'|\S+))*)/i', $instruction, $flagsPart);
+    preg_match_all('/--([a-z-]+)=("[^"]*"|\'[^\']*\'|\S+)/i', $flagsPart[1] ?? '', $flags, PREG_SET_ORDER);
+    $values = [];
+    foreach ($flags as [, $name, $value]) {
+        $values[$name] = preg_replace('/^(["\'])(.*)\1$/', '$2', $value);
+    }
+
+    $interval = parseDockerfileInterval($values['interval'] ?? '');
+    $timeout = parseDockerfileInterval($values['timeout'] ?? '');
+    $retries = preg_match('/^\+?\d{1,9}$/', $values['retries'] ?? '') ? (int) $values['retries'] : null;
+
+    return [
+        'interval' => $interval === 0 ? 30 : $interval,
+        'timeout' => $timeout === 0 ? 30 : $timeout,
+        'start_period' => parseDockerfileInterval($values['start-period'] ?? ''),
+        'retries' => $retries === 0 ? 3 : $retries,
+    ];
+}
+
+/**
+ * Convert a Dockerfile HEALTHCHECK duration (Go duration syntax, for example "1m30s" or "1.5m") to whole seconds.
+ * A value without a unit is read as seconds. A positive value below one second becomes 1, so it does not read as zero.
+ * Returns null when the value is not a valid duration or does not fit the integer column.
+ */
+function parseDockerfileInterval(string $duration): ?int
+{
+    if (str_starts_with($duration, '+')) {
+        $duration = substr($duration, 1);
+    }
+    if (preg_match('/^\d+$/', $duration)) {
+        return (int) $duration <= 2147483647 ? (int) $duration : null;
+    }
+
+    $unitSeconds = ['ns' => 1e-9, 'us' => 1e-6, 'µs' => 1e-6, 'μs' => 1e-6, 'ms' => 1e-3, 's' => 1, 'm' => 60, 'h' => 3600];
+    preg_match_all('/(\d+(?:\.\d*)?|\.\d+)(ns|us|µs|μs|ms|s|m|h)/u', $duration, $parts, PREG_SET_ORDER);
+    if ($parts === [] || implode('', array_column($parts, 0)) !== $duration) {
+        return null;
+    }
+
+    $seconds = 0.0;
+    foreach ($parts as [, $value, $unit]) {
+        $seconds += (float) $value * $unitSeconds[$unit];
+    }
+    if ($seconds > 0 && $seconds < 1) {
+        return 1;
+    }
+
+    // Round away float noise (0.3m = 17.999...s), then drop the fraction: the columns store whole seconds.
+    $seconds = floor(round($seconds, 6));
+
+    return $seconds <= 2147483647 ? (int) $seconds : null;
 }
 
 function addPreviewDeploymentSuffix(string $name, int $pull_request_id = 0): string
@@ -5376,12 +5663,14 @@ function formatContainerStatus(string $status): string
  * Used by modal-confirmation.blade.php to determine if password step should be shown,
  * and by verifyPasswordConfirmation() to enforce the same rule on the server.
  *
+ * @param  bool  $honorTwoStepSetting  False for account security actions (2FA): the instance setting does not
+ *                                     skip their password, as the password.confirm middleware does not
  * @return bool True if password confirmation should be skipped
  */
-function shouldSkipPasswordConfirmation(): bool
+function shouldSkipPasswordConfirmation(bool $honorTwoStepSetting = true): bool
 {
     // Skip if two-step confirmation is globally disabled
-    if (data_get(InstanceSettings::get(), 'disable_two_step_confirmation')) {
+    if ($honorTwoStepSetting && data_get(InstanceSettings::get(), 'disable_two_step_confirmation')) {
         return true;
     }
 
@@ -5411,23 +5700,65 @@ function hasRecentPasswordConfirmation(): bool
  *
  * @param  mixed  $password  The password to verify (may be array if skipped by frontend)
  * @param  Component|null  $component  Optional Livewire component to add errors to
+ * @param  bool  $honorTwoStepSetting  See shouldSkipPasswordConfirmation()
  * @return bool True if verification passed (or skipped), false if password is incorrect
  */
-function verifyPasswordConfirmation(mixed $password, ?Component $component = null): bool
+function verifyPasswordConfirmation(mixed $password, ?Component $component = null, bool $honorTwoStepSetting = true): bool
 {
     // Skip if password confirmation should be skipped
-    if (shouldSkipPasswordConfirmation()) {
+    if (shouldSkipPasswordConfirmation($honorTwoStepSetting)) {
         return true;
     }
 
     // Verify the password
-    if (! is_string($password) || ! Hash::check($password, Auth::user()->password)) {
-        $component?->addError('password', 'The provided password is incorrect.');
+    if (! checkCurrentUserPassword($password)) {
+        $component?->addError('password', currentUserPasswordThrottleMessage() ?? 'The provided password is incorrect.');
 
         return false;
     }
 
     return true;
+}
+
+/**
+ * Check a password against the password of the signed-in user.
+ * Wrong guesses are limited to 5 per user and minute, like at the login form, so a session
+ * whose holder does not know the password cannot try candidates without limit. While the
+ * limit is reached, every password is refused, the right one included.
+ */
+function checkCurrentUserPassword(mixed $password): bool
+{
+    $user = Auth::user();
+    if (! $user) {
+        return false;
+    }
+
+    // Count the attempt before the check, so that parallel requests cannot get past the limit.
+    $rateLimitKey = 'current-password:'.$user->id;
+    if (RateLimiter::tooManyAttempts($rateLimitKey, 5) || RateLimiter::hit($rateLimitKey) > 5) {
+        return false;
+    }
+
+    if (! is_string($password) || ! Hash::check($password, $user->password)) {
+        return false;
+    }
+
+    RateLimiter::clear($rateLimitKey);
+
+    return true;
+}
+
+/**
+ * The message to show while checkCurrentUserPassword() refuses every password, null otherwise.
+ */
+function currentUserPasswordThrottleMessage(): ?string
+{
+    $rateLimitKey = 'current-password:'.Auth::id();
+    if (! RateLimiter::tooManyAttempts($rateLimitKey, 5)) {
+        return null;
+    }
+
+    return 'Too many attempts. Try again in '.RateLimiter::availableIn($rateLimitKey).' seconds.';
 }
 
 /**
@@ -5630,6 +5961,9 @@ function dockerComposeBareReferenceDefault(string $dockerCompose, string $key): 
         }
         if (str_contains($split['operator'], '?')) {
             return null;
+        }
+        if (str_contains($split['operator'], '+')) {
+            continue;
         }
         $defaults[$split['default']] = true;
     }
@@ -5855,7 +6189,7 @@ function convertContainerMemoryBytesToMegabytes(array $metrics): array
 }
 
 /**
- * Resolve shared environment variable patterns like {{environment.VAR}}, {{project.VAR}}, {{team.VAR}}.
+ * Resolve shared environment variable patterns like {{environment.VAR}}, {{project.VAR}}, {{team.VAR}}, {{server.VAR}}.
  *
  * This is the canonical implementation used by both EnvironmentVariable::realValue and the compose parsers
  * to ensure shared variable references are replaced with their actual values.
@@ -5866,23 +6200,20 @@ function resolveSharedEnvironmentVariables(?string $value, $resource): ?string
         return $value;
     }
     $value = trim($value);
-    $sharedEnvsFound = str($value)->matchAll('/{{(.*?)}}/');
-    if ($sharedEnvsFound->isEmpty()) {
-        return $value;
-    }
-    foreach ($sharedEnvsFound as $sharedEnv) {
-        $type = str($sharedEnv)->trim()->match('/(.*?)\./');
-        if (! collect(SHARED_VARIABLE_TYPES)->contains($type)) {
+    preg_match_all(SHARED_VARIABLE_REFERENCE_PATTERN, $value, $references, PREG_SET_ORDER);
+    foreach ($references as [$reference, $type, $variable]) {
+        if (! in_array($type, SHARED_VARIABLE_TYPES, true)) {
             continue;
         }
-        $variable = str($sharedEnv)->trim()->match('/\.(.*)/');
         $id = null;
-        if ($type->value() === 'environment') {
+        if ($type === 'environment') {
             $id = $resource->environment->id;
-        } elseif ($type->value() === 'project') {
+        } elseif ($type === 'project') {
             $id = $resource->environment->project->id;
-        } elseif ($type->value() === 'team') {
+        } elseif ($type === 'team') {
             $id = $resource->team()->id;
+        } elseif ($type === 'server') {
+            $id = data_get($resource, 'destination.server_id');
         }
         if (is_null($id)) {
             continue;
@@ -5893,11 +6224,11 @@ function resolveSharedEnvironmentVariables(?string $value, $resource): ?string
             ->where("{$type}_id", $id)
             ->first();
         if ($found) {
-            $value = str($value)->replace("{{{$sharedEnv}}}", $found->value);
+            $value = str_replace($reference, $found->value, $value);
         }
     }
 
-    return str($value)->value();
+    return $value;
 }
 
 /**
@@ -5906,7 +6237,9 @@ function resolveSharedEnvironmentVariables(?string $value, $resource): ?string
  * The compose parsers write resolved values into `docker_compose`: environment variables, database
  * overrides, and shared variable references. Deployments need those values, so only the displayed
  * copy is redacted. Covered: the resource's locked variables (also variables that reference a locked
- * shared variable) and locked team, project, and environment variables that the raw compose references.
+ * shared variable), and team, project, environment, and server variables that the raw compose or a variable of
+ * the resource references, when they are locked or the logged-in user cannot read them. Without a raw compose,
+ * every such shared variable of the resource's scopes is covered.
  * Values shorter than 4 characters are not replaced, because they would match unrelated text.
  * A parsed compose (array or collection) gets the same replacement in every string value.
  *
@@ -5923,23 +6256,38 @@ function redactLockedValuesInGeneratedCompose(string|array|Collection|null $comp
 
     $values = EnvironmentVariable::logRedactionSecretsFor($resource, includePreview: true, resolveRemoteSecrets: false)['locked'];
 
-    preg_match_all('/{{\s*(\w+)\.([^}\s]+)\s*}}/', (string) $resource->docker_compose_raw, $matches, PREG_SET_ORDER);
-    $references = collect($matches)->filter(fn (array $match): bool => in_array($match[1], ['team', 'project', 'environment'], true));
+    // The parsers resolve the references of the raw compose and of the resource's variables that fill empty compose values.
+    try {
+        $composeReferenceText = EnvironmentVariable::composeReferenceText($resource->docker_compose_raw);
+        $referencesUnknown = blank($resource->docker_compose_raw);
+    } catch (ValidationException) {
+        $composeReferenceText = null;
+        $referencesUnknown = true;
+    }
+    $referenceText = collect([$composeReferenceText])
+        ->merge($resource->environment_variables()->pluck('value'))
+        ->merge($resource instanceof Application ? $resource->environment_variables_preview()->pluck('value') : [])
+        ->implode("\n");
+    preg_match_all(SHARED_VARIABLE_REFERENCE_PATTERN, $referenceText, $matches, PREG_SET_ORDER);
+    $references = collect($matches)->filter(fn (array $match): bool => in_array($match[1], SHARED_VARIABLE_TYPES, true));
+    // Without a readable raw compose, the references of the generated compose are unknown, so every shared variable counts.
     $teamId = $resource->team()?->id;
-    if ($references->isNotEmpty() && $teamId !== null) {
+    if (($references->isNotEmpty() || $referencesUnknown) && $teamId !== null) {
         $scopeIds = [
             'team' => $teamId,
             'project' => $resource->environment?->project_id,
             'environment' => $resource->environment_id,
+            'server' => data_get($resource, 'destination.server_id'),
         ];
+        $canReveal = EnvironmentVariable::sharedVariablesReadableBy(auth()->user());
         $values = SharedEnvironmentVariable::query()
             ->where('team_id', $teamId)
-            ->where('is_shown_once', true)
-            ->whereIn('key', $references->pluck(2)->unique()->values())
+            ->when(! $referencesUnknown, fn ($query) => $query->whereIn('key', $references->pluck(2)->unique()->values()))
             ->get()
-            ->filter(fn (SharedEnvironmentVariable $shared): bool => $references->contains(fn (array $match): bool => $match[1] === $shared->type && $match[2] === $shared->key)
-                && $scopeIds[$shared->type] !== null
-                && (int) $shared->{"{$shared->type}_id"} === (int) $scopeIds[$shared->type])
+            ->filter(fn (SharedEnvironmentVariable $shared): bool => ($referencesUnknown || $references->contains(fn (array $match): bool => $match[1] === $shared->type && $match[2] === $shared->key))
+                && ($scopeIds[$shared->type] ?? null) !== null
+                && (int) $shared->{"{$shared->type}_id"} === (int) $scopeIds[$shared->type]
+                && ($shared->is_shown_once || ! $canReveal($shared)))
             ->pluck('value')
             ->merge($values)
             ->all();
@@ -5955,16 +6303,48 @@ function redactLockedValuesInGeneratedCompose(string|array|Collection|null $comp
         ])
         ->filter(fn (string $value): bool => mb_strlen($value) >= 4)
         ->unique()
-        ->mapWithKeys(fn (string $value): array => [$value => '<locked>']);
+        ->values()
+        ->all();
 
-    if ($variants->isEmpty()) {
+    if ($variants === []) {
         return $compose;
     }
 
-    // strtr() replaces the longest match first and does not search the replaced text again.
-    $redact = function (mixed $value) use (&$redact, $variants): mixed {
+    // Overlapping locked values are masked together: every byte range that any variant covers is replaced, merged
+    // with the ranges that touch it. strtr() would mask only the leftmost of two overlapping values.
+    $mask = function (string $text) use ($variants): string {
+        $ranges = [];
+        foreach ($variants as $variant) {
+            for ($offset = strpos($text, $variant); $offset !== false; $offset = strpos($text, $variant, $offset + 1)) {
+                $ranges[] = [$offset, $offset + strlen($variant)];
+            }
+        }
+        if ($ranges === []) {
+            return $text;
+        }
+        usort($ranges, fn (array $a, array $b): int => $a[0] <=> $b[0]);
+
+        $merged = [array_shift($ranges)];
+        foreach ($ranges as [$start, $end]) {
+            $last = &$merged[count($merged) - 1];
+            if ($start <= $last[1]) {
+                $last[1] = max($last[1], $end);
+            } else {
+                $merged[] = [$start, $end];
+            }
+            unset($last);
+        }
+
+        foreach (array_reverse($merged) as [$start, $end]) {
+            $text = substr_replace($text, '<locked>', $start, $end - $start);
+        }
+
+        return $text;
+    };
+
+    $redact = function (mixed $value) use (&$redact, $mask): mixed {
         return match (true) {
-            is_string($value) => strtr($value, $variants->all()),
+            is_string($value) => $mask($value),
             is_array($value) => array_map($redact, $value),
             $value instanceof Collection => $value->map($redact),
             default => $value,
@@ -6501,4 +6881,45 @@ function countryName(?string $a2): string
     ];
 
     return $names[$code] ?? $unknown;
+}
+
+/**
+ * Compare the configuration of a database or service with its stored hash, and store the new hash when $save is set.
+ *
+ * The configuration contains environment variable values, and the API returns `config_hash` to readers who cannot
+ * read those values, so the hash is keyed with the app key. A hash that an older version stored as a plain MD5
+ * still matches an unchanged configuration, and it is replaced by the keyed hash.
+ */
+function updateResourceConfigurationHash(Model $resource, string $configuration, bool $save): bool
+{
+    $newConfigHash = hash_hmac('sha256', $configuration, (string) config('app.key'));
+    $oldConfigHash = data_get($resource, 'config_hash');
+
+    if ($oldConfigHash !== null && hash_equals($oldConfigHash, md5($configuration))) {
+        $resource->forceFill(['config_hash' => $newConfigHash])->saveQuietly();
+
+        return false;
+    }
+    if ($oldConfigHash !== null && hash_equals($oldConfigHash, $newConfigHash)) {
+        return false;
+    }
+    if ($save) {
+        $resource->config_hash = $newConfigHash;
+        $resource->save();
+    }
+
+    return true;
+}
+
+/**
+ * An http(s) Git URL without the user and password part. Other URLs, such as `git@host:owner/repo`, are returned
+ * unchanged.
+ */
+function gitUrlWithoutCredentials(?string $url): ?string
+{
+    if (! is_string($url) || preg_match('#^(https?://)[^/@\s]*@#i', $url, $matches) !== 1) {
+        return $url;
+    }
+
+    return $matches[1].substr($url, strlen($matches[0]));
 }

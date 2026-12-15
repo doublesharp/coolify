@@ -41,14 +41,9 @@
                     search: '',
                     page: 1,
                     perPage: 10,
-                    tokens: @js($tokens->map(fn ($token) => [
-                        'id' => (string) $token->id,
-                        'search' => Str::lower(collect([$token->name, ...($token->abilities ?? [])])
-                            ->merge($token->scopes === null
-                                ? ['All resources in the team']
-                                : collect($token->scopes)->map(fn ($scope) => $scopeLabels[($scope['scope'] ?? '').':'.($scope['uuid'] ?? '')] ?? null)->filter())
-                            ->join(' ')),
-                    ])->values()),
+                    get tokens() {
+                        return this.$wire.tokenSearchIndex;
+                    },
                     get filteredTokens() {
                         const query = this.search.trim().toLowerCase();
 
@@ -187,7 +182,7 @@
                                     </div>
                                     <div class="flex items-center justify-end gap-1">
                                         @if (auth()->id() === $token->tokenable_id)
-                                            <x-table.row-actions label="Token actions">
+                                            <x-table.row-actions label="Actions for {{ $token->name }}">
                                                 <x-table.row-action
                                                     x-on:click="editToken({{ \Illuminate\Support\Js::from(App\Livewire\Forms\ApiTokenForm::valuesOf($token)) }})">
                                                     Edit

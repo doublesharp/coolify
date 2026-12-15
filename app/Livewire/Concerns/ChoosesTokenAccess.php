@@ -56,6 +56,7 @@ trait ChoosesTokenAccess
      */
     protected function checkTokenAccess(ApiTokenForm $form, array $permissions, int $teamId): array
     {
+        sort($permissions);
         $form->selectedScopes = $this->withoutCoveredScopes($form->selectedScopes);
         $scopes = $form->scopeMode === 'selected' ? $this->parseSelectedScopes($form->selectedScopes, $teamId) : null;
 

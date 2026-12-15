@@ -9,8 +9,10 @@ use App\Models\Environment;
 use App\Models\PersonalAccessToken;
 use App\Models\Project;
 use App\Models\Scopes\VisibleThroughAccessGrants;
+use App\Models\Server;
 use App\Models\Service;
 use App\Models\StandaloneClickhouse;
+use App\Models\StandaloneDocker;
 use App\Models\StandaloneDragonfly;
 use App\Models\StandaloneKeydb;
 use App\Models\StandaloneMariadb;
@@ -19,6 +21,7 @@ use App\Models\StandaloneMysql;
 use App\Models\StandalonePostgresql;
 use App\Models\StandaloneRedis;
 use App\Models\StandaloneSqlite;
+use App\Models\SwarmDocker;
 use App\Models\User;
 use Closure;
 use Illuminate\Database\Eloquent\Builder;
@@ -55,6 +58,9 @@ class AccessResolver
     /** @var array<string, AccessGrants> */
     private array $layers = [];
 
+    /** @var array<int, array{0: int, 1: int}|null> team and project of each located environment */
+    private array $environmentLocations = [];
+
     private bool $resolving = false;
 
     private int $unscopedDepth = 0;
@@ -86,6 +92,7 @@ class AccessResolver
     public function flush(): void
     {
         $this->layers = [];
+        $this->environmentLocations = [];
     }
 
     /**
@@ -126,6 +133,15 @@ class AccessResolver
             return [];
         }
 
+        return self::grantsOfMembership($membership);
+    }
+
+    /**
+     * @param  object  $membership  a `team_user` row
+     * @return list<Grant>|null null for owners and admins
+     */
+    private static function grantsOfMembership(object $membership): ?array
+    {
         $role = $membership->role ?? null;
         if ($role === 'admin' || $role === 'owner') {
             return null;
@@ -228,6 +244,57 @@ class AccessResolver
     }
 
     /**
+     * True when the user (and the current token) has the level on at least one resource that runs on the server,
+     * as its main destination or as an additional server of an application.
+     */
+    public function allowsOnServer(User $user, AccessLevel $level, Server $server): bool
+    {
+        $teamId = (int) $server->team_id;
+        if (! $this->isMember($user, $teamId)) {
+            return false;
+        }
+
+        $layers = $this->layersFor($user, $teamId);
+        if ($layers === []) {
+            return true;
+        }
+
+        $environmentProjects = $this->teamEnvironments($teamId)->pluck('environments.project_id', 'environments.id')->all();
+        if ($environmentProjects === []) {
+            return false;
+        }
+
+        foreach (self::RESOURCE_MODELS as $modelClass) {
+            $resources = $modelClass::withoutGlobalScope(VisibleThroughAccessGrants::class)
+                ->whereIn('environment_id', array_keys($environmentProjects))
+                ->where(function (Builder $query) use ($modelClass, $server) {
+                    $query->whereHasMorph('destination', [StandaloneDocker::class, SwarmDocker::class], fn (Builder $destination) => $destination->where('server_id', $server->id));
+                    if ($modelClass === Application::class) {
+                        $query->orWhereHas('additional_servers', fn (Builder $servers) => $servers->whereKey($server->id));
+                    }
+                })
+                ->get(['uuid', 'environment_id']);
+
+            foreach ($resources as $resource) {
+                $environmentId = (int) $resource->environment_id;
+                $projectId = $environmentProjects[$environmentId];
+                $allowed = true;
+                foreach ($layers as $layer) {
+                    if (! $layer->allows($level, $projectId, $environmentId, $resource->uuid)) {
+                        $allowed = false;
+                        break;
+                    }
+                }
+                if ($allowed) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /**
      * True when the user has every level of every grant, at that scope or above it.
      * A token can never get more access than the user who owns it.
      *
@@ -276,12 +343,58 @@ class AccessResolver
             return [];
         }
 
-        $teamId = data_get($user->currentAccessToken(), 'team_id') ?? data_get(session('currentTeam'), 'id');
-        if ($teamId === null || ! $this->isMember($user, (int) $teamId)) {
+        $teamId = $this->currentTeamId($user);
+        if ($teamId === null || ! $this->isMember($user, $teamId)) {
             return [];
         }
 
-        return $this->layersFor($user, (int) $teamId);
+        return $this->layersFor($user, $teamId);
+    }
+
+    /**
+     * Member layers of the authenticated user in their other teams that do not cover the whole team, for list
+     * queries. A page stays open when the session switches to another team and keeps loading records by the team
+     * of its resource, so the grants of that team must still hide the rest of it.
+     *
+     * @return array<int, AccessGrants> team ID => layer
+     */
+    public function otherTeamLayers(): array
+    {
+        if ($this->resolving) {
+            return [];
+        }
+
+        $user = auth()->user();
+        if (! $user instanceof User) {
+            return [];
+        }
+
+        $currentTeamId = $this->currentTeamId($user);
+        // Like membership(): use the loaded relation, but never load it here.
+        $teams = $user->relationLoaded('teams') ? $user->teams : $user->teams()->get();
+
+        $layers = [];
+        foreach ($teams as $team) {
+            $teamId = (int) $team->id;
+            $memberGrants = self::grantsOfMembership($team->pivot);
+            if ($teamId === $currentTeamId || $memberGrants === null) {
+                continue;
+            }
+
+            $layer = $this->cachedLayer($teamId, $memberGrants);
+            if (! $layer->coversWholeTeam()) {
+                $layers[$teamId] = $layer;
+            }
+        }
+
+        return $layers;
+    }
+
+    private function currentTeamId(User $user): ?int
+    {
+        $teamId = data_get($user->currentAccessToken(), 'team_id') ?? data_get(session('currentTeam'), 'id');
+
+        return $teamId === null ? null : (int) $teamId;
     }
 
     /**
@@ -431,22 +544,29 @@ class AccessResolver
             return null;
         }
 
-        $this->resolving = true;
-        try {
-            $environment = Environment::withoutGlobalScope(VisibleThroughAccessGrants::class)
-                ->with(['project' => fn ($query) => $query->withoutGlobalScope(VisibleThroughAccessGrants::class)])
-                ->find($environmentId);
-        } finally {
-            $this->resolving = false;
+        if (! array_key_exists($environmentId, $this->environmentLocations)) {
+            $this->resolving = true;
+            try {
+                $environment = Environment::withoutGlobalScope(VisibleThroughAccessGrants::class)
+                    ->with(['project' => fn ($query) => $query->withoutGlobalScope(VisibleThroughAccessGrants::class)])
+                    ->find($environmentId);
+            } finally {
+                $this->resolving = false;
+            }
+
+            $this->environmentLocations[$environmentId] = $environment?->project === null
+                ? null
+                : [$environment->project->team_id, $environment->project_id];
         }
 
-        if ($environment?->project === null) {
+        $location = $this->environmentLocations[$environmentId];
+        if ($location === null) {
             return null;
         }
 
         $resourceUuid = $target instanceof Environment ? null : $target->getAttribute('uuid');
 
-        return [$environment->project->team_id, $environment->project_id, $environment->id, $resourceUuid];
+        return [$location[0], $location[1], (int) $environmentId, $resourceUuid];
     }
 
     /**

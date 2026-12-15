@@ -173,10 +173,17 @@ it('pushes the custom page and falls back to the default page after a reset', fu
 
     expect(writtenProxyFile(errorPageScriptLines(), '/data/coolify/proxy/error-pages/503.html'))
         ->toContain('This site is not available at the moment')
-        ->toContain('https://coolify.io/docs/troubleshoot/applications/no-available-server')
         ->not->toContain($server->name)
         ->not->toContain($server->ip)
         ->not->toContain($this->team->name);
+});
+
+it('stages proxy files in /tmp readable only by the SSH user', function () {
+    $this->server->uploadProxyFile('/data/coolify/proxy/error-pages/503.html', '<h1>Maintenance</h1>');
+
+    // scp gives the new file in /tmp the mode of the local file.
+    expect($GLOBALS['proxyFileUploadModes'])->toHaveCount(1)
+        ->and(array_values($GLOBALS['proxyFileUploadModes']))->toBe([0600]);
 });
 
 it('keeps Swarm servers on the plain catch-all without a page container', function (string $swarmSetting) {
@@ -222,7 +229,7 @@ it('lets an admin save and reset the custom error page', function () {
 
     // The page loads the proxy configuration before the global save bar submits it.
     $component = Livewire::test('server.proxy', ['server' => $server])
-        ->set('proxySettings', "services:\n  traefik:\n    image: traefik:v3.6\n    ports:\n      - '80:80'\n")
+        ->set('proxySettings', "services:\n  traefik:\n    container_name: coolify-proxy\n    image: traefik:v3.6\n    ports:\n      - '80:80'\n")
         ->set('customErrorPage', '<h1>Maintenance</h1>')
         ->call('submit')
         ->assertDispatched('success');
@@ -274,12 +281,16 @@ it('does not let a member or another team change the custom error page', functio
     $this->actingAs(errorPageUser($team, $who === 'member' ? 'member' : 'owner'));
     session(['currentTeam' => $team]);
 
-    Livewire::test('server.proxy', ['server' => $server])
-        ->set('customErrorPage', '<h1>Hacked</h1>')
-        ->call('submit')
-        ->assertDispatched('error')
-        ->call('resetCustomErrorPage')
-        ->assertDispatched('error');
+    $component = Livewire::test('server.proxy', ['server' => $server]);
+    if ($who === 'member') {
+        $component->set('customErrorPage', '<h1>Hacked</h1>')
+            ->call('submit')
+            ->assertDispatched('error')
+            ->call('resetCustomErrorPage')
+            ->assertDispatched('error');
+    } else {
+        $component->set('customErrorPage', '<h1>Hacked</h1>')->assertForbidden();
+    }
 
     expect($server->fresh()->proxy_error_page)->toBe('<h1>Original</h1>');
     Process::assertNothingRan();

@@ -215,7 +215,7 @@
                         @if ($buildPack === 'dockercompose')
                             <div class="flex flex-col gap-2">
                                 <x-forms.repository-paths class="lg:grid-cols-2" base="baseDirectory"
-                                    file="dockerComposeLocation" fileLabel="Docker compose location"
+                                    file="dockerComposeLocation" fileLabel="Docker compose location" compose
                                     defaultFile="/docker-compose.yaml" disabled="shouldDisable()" />
                                 <div class="w-full sm:w-96">
                                     <x-forms.checkbox instantSave id="isPreserveRepositoryEnabled"
@@ -311,7 +311,7 @@
                                     @endif
                                     <x-forms.listbox id="isBuildServerEnabled" label="Builder selection"
                                         onChange="instantSave" :options="$buildServerOptions"
-                                        helper="Build your application on a dedicated build server. If several build servers are connected, Coolify picks an available one automatically. {{ $buildServerFallbackPolicy }} More info in the <a href='https://coolify.io/docs/knowledge-base/server/build-server' class='underline' target='_blank'>documentation</a>."
+                                        helper="Build your application on a dedicated build server. Only servers with the role <strong>Builds only</strong> are used. Servers with the role <strong>Deployments and builds</strong> are not used. If several build servers are connected, Coolify picks an available one automatically. {{ $buildServerFallbackPolicy }} More info in the <a href='https://coolify.io/docs/knowledge-base/server/build-server' class='underline' target='_blank'>documentation</a>."
                                         x-bind:disabled="!canUpdate" />
                                 </div>
                             @endif
@@ -429,7 +429,7 @@
                                 <x-forms.input id="dockerRegistryImageName" required label="Image"
                                     placeholder="ghcr.io/your-org/your-app" x-bind:disabled="!canUpdate" />
                                 <x-forms.input id="dockerRegistryImageTag"
-                                    helper="If set, it will tag the built image with this tag too. <br><br>Example: If you set it to 'latest', it will push the image with the commit sha tag + with the latest tag."
+                                    helper="If set, Coolify also tags the built image with this tag. The commit SHA tag stays, and the container runs it. <br><br>Example: If you set it to 'latest', Coolify pushes the image with the commit SHA tag and the latest tag. <br><br>Two applications cannot push the same Docker image name, also with different tags. Use a different image name for each application, for example ghcr.io/your-org/your-app-staging."
                                     placeholder="latest" label="Tag"
                                     x-bind:disabled="!canUpdate" />
                             @else
@@ -439,7 +439,7 @@
                                     label="Image" x-bind:disabled="!canUpdate" />
                                 <x-forms.input id="dockerRegistryImageTag"
                                     placeholder="latest"
-                                    helper="If set, it will tag the built image with this tag too. <br><br>Example: If you set it to 'latest', it will push the image with the commit sha tag + with the latest tag."
+                                    helper="If set, Coolify also tags the built image with this tag. The commit SHA tag stays, and the container runs it. <br><br>Example: If you set it to 'latest', Coolify pushes the image with the commit SHA tag and the latest tag. <br><br>Two applications cannot push the same Docker image name, also with different tags. Use a different image name for each application, for example ghcr.io/your-org/your-app-staging."
                                     label="Tag" x-bind:disabled="!canUpdate" />
                             @endif
                         @endif
@@ -611,6 +611,38 @@
                                 ['value' => false, 'label' => 'Keep unescaped (allow env variables)'],
                             ]" x-bind:disabled="!canUpdate" />
                     </div>
+                    @if (count($labelHostsLostOnManagedLabels) > 0)
+                        <div x-data="{ modalOpen: true }" @keydown.escape.window="modalOpen = false; $wire.cancelManagedLabels()"
+                            class="relative h-auto w-auto">
+                            <template x-teleport="body">
+                                <div x-show="modalOpen" class="fixed inset-0 z-99 flex min-h-full items-center justify-center overflow-y-auto p-4" x-cloak>
+                                    <div class="absolute inset-0 bg-black/50 backdrop-blur-[2px]"></div>
+                                    <div x-trap.inert.noscroll="modalOpen" role="dialog" aria-modal="true" aria-labelledby="managed-labels-switch-title"
+                                        class="application-settings-form application-settings-section relative w-full lg:min-w-[36rem] lg:max-w-2xl"
+                                        style="box-shadow: 0 0 0 1px var(--coollabs-hairline), var(--shadow-modal)">
+                                        <header>
+                                            <h3 id="managed-labels-switch-title">Switch to labels managed by Coolify?</h3>
+                                        </header>
+                                        <div class="application-settings-section-body">
+                                            <x-callout type="warning" title="These hosts will stop working" class="mb-4">
+                                                Coolify makes the labels from the domains on the Domains page. Your labels route these hosts, but the domains do not contain them:
+                                                <ul class="mt-2 ml-4 list-disc">
+                                                    @foreach ($labelHostsLostOnManagedLabels as $url)
+                                                        <li><strong>{{ $url }}</strong></li>
+                                                    @endforeach
+                                                </ul>
+                                                <p class="mt-2">To keep them, add them on the Domains page after the switch, then redeploy.</p>
+                                            </x-callout>
+                                            <div class="mt-4 flex flex-wrap justify-end gap-2 border-t border-neutral-200 pt-4 dark:border-white/[0.08]">
+                                                <x-forms.button @click="modalOpen = false; $wire.cancelManagedLabels()">Cancel</x-forms.button>
+                                                <x-forms.button wire:click="confirmManagedLabels" @click="modalOpen = false" isError>Switch anyway</x-forms.button>
+                                            </div>
+                                        </div>
+                                    </div>
+                                </div>
+                            </template>
+                        </div>
+                    @endif
                     <div class="mt-5 border-t border-neutral-200 pt-5 dark:border-white/[0.07]">
                         <div class="mb-1.5 flex items-center justify-between gap-3">
                             <label class="flex w-fit items-center gap-1.5" style="margin-bottom: 0">Active labels</label>
