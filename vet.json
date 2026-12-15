@@ -229,8 +229,8 @@
             "hash": "tree-v2:c87e5d6482253928932f38ada2184333cccc8be28081642f4f1b41dc66734822"
         },
         "nesbot/carbon": {
-            "version": "3.14.1",
-            "hash": "tree-v2:a5a16a60481dc65e8852ac76a275ab81dcb42947cf82c48aac3b36f85a584a86"
+            "version": "3.15.2",
+            "hash": "tree-v2:a09bebffca7e9d03540f43f4031a21b9ac851997a5c350449b9e862035979d21"
         },
         "nette/schema": {
             "version": "v1.3.6",
@@ -485,12 +485,12 @@
             "hash": "tree-v2:ccfbd1e8a695b968ba0e8b70663c8313ee60235ec562c27e51d1e7ec20ca5881"
         },
         "spomky-labs/cbor-php": {
-            "version": "3.4.2",
-            "hash": "tree-v2:5017024176dcdeeec0e9224abdc211bdad50da7d66d71fd4a7b5f4412b523290"
+            "version": "3.4.3",
+            "hash": "tree-v2:87a903596f2b89bb17ce31827e78544aec46cd476d77b7f7e010b77ff549af17"
         },
         "spomky-labs/pki-framework": {
-            "version": "1.6.3",
-            "hash": "tree-v2:8878022c5dc6d32ad0c56bb2806806d5ff1602ae9a10f5bbccd8027283ae8943"
+            "version": "1.6.4",
+            "hash": "tree-v2:79838b705e475b3e0aa9bee4a8afacaf1da99867a7ea2df8edd1b1d9dde37615"
         },
         "stevebauman/purify": {
             "version": "v6.3.2",
@@ -595,6 +595,10 @@
         "symfony/polyfill-php85": {
             "version": "v1.43.0",
             "hash": "tree-v2:7399609adce52ef72aab96a3db35805814b486e6a46d30b2ed8e69f587eb3c8f"
+        },
+        "symfony/polyfill-time": {
+            "version": "v1.42.0",
+            "hash": "tree-v2:dfedcc7490d9229268f458c6d22212ea5353960f9b7a1792e21a9a81ff16a35b"
         },
         "symfony/polyfill-uuid": {
             "version": "v1.43.0",
