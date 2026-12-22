@@ -1784,6 +1784,9 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
         if ($this->is_this_additional_server) {
             return;
         }
+        if ($this->application->memberWhoCanReplaceImageOutsideAccess() !== null) {
+            throw new DeploymentException($this->application->imageReplacementOutsideAccessMessage());
+        }
         try {
             instant_remote_process(["docker images --format '{{json .}}' {$this->production_image_name}"], $this->server);
             $this->application_deployment_queue->addLogEntry('----------------------------------------');
@@ -2461,7 +2464,7 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
         if ($this->pull_request_id === 0) {
             // Generate SERVICE_ variables first for dockercompose
             if ($this->build_pack === 'dockercompose') {
-                foreach ($this->composeServiceUrlVariables($this->application->docker_compose_domains) as $key => $value) {
+                foreach ($this->composeServiceUrlVariables($this->application) as $key => $value) {
                     $envs->push($key.'='.$value);
                 }
 
@@ -2524,7 +2527,7 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
         } else {
             // Generate SERVICE_ variables first for dockercompose preview
             if ($this->build_pack === 'dockercompose') {
-                foreach ($this->composeServiceUrlVariables(data_get($this->preview, 'docker_compose_domains')) as $key => $value) {
+                foreach ($this->composeServiceUrlVariables($this->preview) as $key => $value) {
                     $envs->push($key.'='.$value);
                 }
 
@@ -2617,31 +2620,22 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
 
     /**
      * SERVICE_URL_* and SERVICE_FQDN_* values from the compose domains. Port-suffixed variables
-     * that the parser stored (SERVICE_URL_APP_3000) get the same value with the port appended.
+     * that the parser stored (SERVICE_URL_APP_3000) get the domain of their port with the port appended.
      *
      * @return array<string, string>
      */
-    private function composeServiceUrlVariables(?string $domainsJson): array
+    private function composeServiceUrlVariables(Application|ApplicationPreview|null $domainOwner): array
     {
         $storedKeys = $this->application->environment_variables()->pluck('key');
+        $portOverrides = $domainOwner?->domain_port_overrides;
         $variables = [];
-        foreach (json_decode($domainsJson ?: '[]', true) ?: [] as $forServiceName => $domain) {
+        foreach (json_decode($domainOwner?->docker_compose_domains ?: '[]', true) ?: [] as $forServiceName => $domain) {
             $parsedDomain = composeDomainEntryString($domain);
             if (blank($parsedDomain)) {
                 continue;
             }
-            $url = Url::fromString(str($parsedDomain)->explode(',')->first())->withPort(null);
-            $values = ['URL' => $url->__toString(), 'FQDN' => $url->getHost()];
             $serviceEnvKey = str(normalizeComposeServiceName((string) $forServiceName))->upper()->value();
-            foreach ($values as $type => $value) {
-                $variables["SERVICE_{$type}_{$serviceEnvKey}"] = $value;
-            }
-            $pattern = '/^SERVICE_(URL|FQDN)_'.preg_quote($serviceEnvKey, '/').'_(\d+)$/';
-            foreach ($storedKeys as $key) {
-                if (preg_match($pattern, $key, $matches)) {
-                    $variables[$key] = "{$values[$matches[1]]}:{$matches[2]}";
-                }
-            }
+            $variables = array_merge($variables, composeServiceUrlValues($serviceEnvKey, $parsedDomain, $storedKeys, $portOverrides));
         }
 
         return $variables;
@@ -2877,7 +2871,7 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
                 }
 
                 // Generate SERVICE_FQDN & SERVICE_URL for non-PR deployments
-                foreach ($this->composeServiceUrlVariables($this->application->docker_compose_domains) as $key => $value) {
+                foreach ($this->composeServiceUrlVariables($this->application) as $key => $value) {
                     $envs_dict[$key] = escapeBashEnvValue($value);
                 }
             } else {
@@ -2886,7 +2880,7 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
                 }
 
                 // Generate SERVICE_FQDN & SERVICE_URL for preview deployments with PR-specific domains
-                foreach ($this->composeServiceUrlVariables(data_get($this->preview, 'docker_compose_domains')) as $key => $value) {
+                foreach ($this->composeServiceUrlVariables($this->preview) as $key => $value) {
                     $envs_dict[$key] = escapeBashEnvValue($value);
                 }
             }
@@ -3627,6 +3621,9 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
                 }
             }
         } catch (Exception $e) {
+            if ($e instanceof DeploymentException && $e->isMessageAlreadyLogged()) {
+                throw $e;
+            }
             throw new DeploymentException('Rolling update failed ('.get_class($e).'): '.$e->getMessage(), $e->getCode(), $e);
         }
     }
@@ -4105,6 +4102,8 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
             }
             if ($result['status'] !== 'queued') {
                 $this->application_deployment_queue->addLogEntry("Deployment to {$server->name} was not queued: {$result['message']}", 'stderr');
+                // The server keeps the old version, so the deployment notification reports a failure.
+                Cache::put("multi-server-deployment-not-queued:{$this->deployment_uuid}", true, now()->addDay());
 
                 continue;
             }
@@ -5040,6 +5039,27 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
         return $base;
     }
 
+    /**
+     * Railpack uses `deploy.aptPackages` of the config file instead of RAILPACK_DEPLOY_APT_PACKAGES,
+     * so the healthcheck tools must also go into that list.
+     */
+    private function with_railpack_healthcheck_apt_packages(array $config): array
+    {
+        $packages = data_get($config, 'deploy.aptPackages');
+        if (! is_array($packages) || $this->is_assoc_array($packages)) {
+            return $config;
+        }
+
+        foreach (['curl', 'wget'] as $package) {
+            if (! in_array($package, $packages, true)) {
+                $packages[] = $package;
+            }
+        }
+        $config['deploy']['aptPackages'] = $packages;
+
+        return $config;
+    }
+
     private function railpack_config_overrides(): array
     {
         return [];
@@ -5082,6 +5102,8 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
                 'repository railpack.json'
             );
         }
+
+        $repositoryConfig = $this->with_railpack_healthcheck_apt_packages($repositoryConfig);
 
         $overrides = $this->railpack_config_overrides();
         if ($repositoryConfig === [] && $overrides === []) {
@@ -6397,46 +6419,42 @@ COPY ./nginx.conf /etc/nginx/conf.d/default.conf
             ->delay(now()->addMinutes(5));
     }
 
+    /**
+     * @throws DeploymentException When the new container is not healthy. The old container keeps running, and the
+     *                             deployment stops, so the success path (post-deployment command) does not run.
+     */
     private function stop_running_container(bool $force = false)
     {
+        if (! $this->newVersionIsHealthy() && ! $force) {
+            if ($this->application->dockerfile || $this->application->build_pack === 'dockerfile' || $this->application->build_pack === 'dockerimage') {
+                $this->application_deployment_queue->addLogEntry('----------------------------------------');
+                $this->application_deployment_queue->addLogEntry("WARNING: Dockerfile or Docker Image based deployment detected. The healthcheck needs a curl or wget command to check the health of the application. Please make sure that it is available in the image or turn off healthcheck on Coolify's UI.");
+                $this->application_deployment_queue->addLogEntry('----------------------------------------');
+            }
+            $message = 'New container is not healthy, rolling back to the old container.';
+            $this->application_deployment_queue->addLogEntry($message);
+
+            // Stop the new container with its grace period here. failed() then removes it.
+            $this->graceful_shutdown_container($this->container_name, skipRemove: true);
+            throw DeploymentException::alreadyLogged($message);
+        }
+
         try {
             $this->application_deployment_queue->addLogEntry('Removing old containers.');
-            if ($this->newVersionIsHealthy() || $force) {
-                if ($this->application->settings->is_consistent_container_name_enabled) {
-                    $containers = getCurrentApplicationContainerStatus($this->server, $this->application, $this->pull_request_id);
-                    $this->containerNamesToRemove($containers)->each(function (string $containerName) {
-                        $this->graceful_shutdown_container($containerName);
-                    });
-                } else {
-                    $containers = getCurrentApplicationContainerStatus($this->server, $this->application, $this->pull_request_id);
-                    $this->oldGeneratedContainerNames($containers)->each(function (string $containerName) {
-                        $this->graceful_shutdown_container($containerName);
-                    });
-                }
-            } else {
-                if ($this->application->dockerfile || $this->application->build_pack === 'dockerfile' || $this->application->build_pack === 'dockerimage') {
-                    $this->application_deployment_queue->addLogEntry('----------------------------------------');
-                    $this->application_deployment_queue->addLogEntry("WARNING: Dockerfile or Docker Image based deployment detected. The healthcheck needs a curl or wget command to check the health of the application. Please make sure that it is available in the image or turn off healthcheck on Coolify's UI.");
-                    $this->application_deployment_queue->addLogEntry('----------------------------------------');
-                }
-                $this->application_deployment_queue->addLogEntry('New container is not healthy, rolling back to the old container.');
-                $this->failDeployment();
-                $this->graceful_shutdown_container($this->container_name);
-            }
+            $containers = getCurrentApplicationContainerStatus($this->server, $this->application, $this->pull_request_id);
+            $containerNames = $this->application->settings->is_consistent_container_name_enabled
+                ? $this->containerNamesToRemove($containers)
+                : $this->oldGeneratedContainerNames($containers);
+            $containerNames->each(function (string $containerName) {
+                $this->graceful_shutdown_container($containerName);
+            });
         } catch (Exception $e) {
-            // If new version is healthy, this is just cleanup - don't fail the deployment
-            if ($this->newVersionIsHealthy() || $force) {
-                $this->application_deployment_queue->addLogEntry(
-                    "Warning: Could not remove old container: {$e->getMessage()}",
-                    'stderr',
-                    hidden: true
-                );
-
-                return; // Don't re-throw - cleanup failures shouldn't fail successful deployments
-            }
-
-            // Only re-throw if deployment hasn't succeeded yet
-            throw new DeploymentException("Failed to stop running container: {$e->getMessage()}", $e->getCode(), $e);
+            // The new version is healthy (or the old containers must stop first), so this is only cleanup.
+            $this->application_deployment_queue->addLogEntry(
+                "Warning: Could not remove old container: {$e->getMessage()}",
+                'stderr',
+                hidden: true
+            );
         }
     }
 
@@ -7698,7 +7716,7 @@ COPY ./nginx.conf /etc/nginx/conf.d/default.conf
 
         $queuedAdditionalDeployments = $this->only_this_server ? 0 : $this->deploy_to_additional_destinations();
         if ($queuedAdditionalDeployments === 0) {
-            $this->sendDeploymentNotification(DeploymentSuccess::class);
+            $this->sendDeploymentNotification(Cache::has("multi-server-deployment-not-queued:{$this->deployment_uuid}") ? DeploymentFailed::class : DeploymentSuccess::class);
 
             return;
         }
@@ -7747,10 +7765,13 @@ COPY ./nginx.conf /etc/nginx/conf.d/default.conf
         }
 
         $unsuccessful = $deployments->first(fn (ApplicationDeploymentQueue $deployment) => $deployment->status !== ApplicationDeploymentStatus::FINISHED->value);
+        // A server that was not queued has no deployment; the log of the main deployment tells why.
+        $failedDeploymentUuid = $unsuccessful?->deployment_uuid
+            ?? (Cache::has("multi-server-deployment-not-queued:{$parentDeploymentUuid}") ? $parentDeploymentUuid : null);
         // Additional servers pull the image and do not clone, so only the main deployment has the commit message.
         $parentDeployment = ApplicationDeploymentQueue::query()->where('deployment_uuid', $parentDeploymentUuid)->first();
-        $this->application->environment->project->team?->notify($unsuccessful
-            ? new DeploymentFailed($this->application, $unsuccessful->deployment_uuid, $this->preview, $parentDeployment)
+        $this->application->environment->project->team?->notify($failedDeploymentUuid
+            ? new DeploymentFailed($this->application, $failedDeploymentUuid, $this->preview, $parentDeployment)
             : new DeploymentSuccess($this->application, $parentDeploymentUuid, $this->preview, $parentDeployment));
     }
 
