@@ -904,7 +904,8 @@ class ServersController extends Controller
 
         $server->update($updateFields);
         if ($serverRole !== null) {
-            $server->settings()->update([
+            // Update through the model: its events turn Sentinel off on a build server.
+            $server->settings->update([
                 'server_role' => $serverRole,
                 'is_build_server' => $serverRole === ServerRole::BUILD,
             ]);
@@ -1104,6 +1105,9 @@ class ServersController extends Controller
         if ($removeSshKey && ! $deleteFromProvider) {
             if ($server->definedResources()->count() > 0) {
                 return response()->json(['message' => 'Delete the resources of the server first, then delete the server with remove_ssh_key.'], 422);
+            }
+            if (! $server->settings->is_reachable) {
+                return response()->json(['message' => 'The server is not reachable, so the SSH key cannot be removed from it. Delete the server without remove_ssh_key.'], 422);
             }
             $context = ['team_id' => $teamId, 'server_uuid' => $server->uuid, 'server_name' => $server->name, 'private_key_uuid' => $server->privateKey?->uuid];
             try {

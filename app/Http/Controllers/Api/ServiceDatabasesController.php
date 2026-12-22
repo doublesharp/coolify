@@ -31,9 +31,12 @@ class ServiceDatabasesController extends Controller
             new OA\Parameter(name: 'uuid', in: 'path', description: 'Service UUID.', required: true, schema: new OA\Schema(type: 'string')),
             new OA\Parameter(name: 'database_uuid', in: 'path', description: 'Service database UUID.', required: true, schema: new OA\Schema(type: 'string')),
         ],
+        requestBody: new OA\RequestBody(required: true, content: new OA\MediaType(mediaType: 'multipart/form-data', schema: new OA\Schema(ref: '#/components/schemas/DatabaseImportUpload'))),
         responses: [
             new OA\Response(response: 201, description: 'Upload completed'),
             new OA\Response(response: 422, ref: '#/components/responses/422'),
+            new OA\Response(response: 429, description: 'Too many uploads at the same time.'),
+            new OA\Response(response: 507, description: 'The backup uploads of the team or of all teams use their storage limit, or the Coolify host has not enough free disk space.'),
         ]
     )]
     public function upload_import(Request $request): JsonResponse
@@ -334,13 +337,15 @@ class ServiceDatabasesController extends Controller
         $isPublic = $payload['is_public'] ?? $serviceDatabase->is_public;
         // An explicit null clears the stored port, so it must not fall back to it here.
         $publicPort = array_key_exists('public_port', $payload) ? $payload['public_port'] : $serviceDatabase->public_port;
-        if ($isPublic && ! $publicPort) {
+        // Older versions stored public databases without a port; only a change of public access is checked.
+        $changesPublicAccess = array_key_exists('is_public', $payload) || array_key_exists('public_port', $payload);
+        if ($changesPublicAccess && $isPublic && ! $publicPort) {
             return response()->json([
                 'message' => 'Validation failed.',
                 'errors' => ['public_port' => ['A public port is required when the database is public.']],
             ], 422);
         }
-        if ($isPublic && isPublicPortAlreadyUsed($server, $publicPort, $serviceDatabase->id)) {
+        if ($isPublic && $publicPort && isPublicPortAlreadyUsed($server, (int) $publicPort, $serviceDatabase->id)) {
             return response()->json(['message' => 'Public port already used by another database.'], 400);
         }
 
@@ -381,6 +386,20 @@ class ServiceDatabasesController extends Controller
             new OA\Parameter(name: 'uuid', in: 'path', required: true, schema: new OA\Schema(type: 'string')),
             new OA\Parameter(name: 'database_uuid', in: 'path', required: true, schema: new OA\Schema(type: 'string')),
             new OA\Parameter(
+                name: 'since',
+                in: 'query',
+                description: 'Only return logs after this time: an RFC 3339 timestamp such as `2026-12-17T19:15:00Z`, a Unix timestamp, or a duration before now such as `2h`.',
+                required: false,
+                schema: new OA\Schema(type: 'string'),
+            ),
+            new OA\Parameter(
+                name: 'until',
+                in: 'query',
+                description: 'Only return logs before this time, in the same formats as `since`. `lines` then counts back from this time.',
+                required: false,
+                schema: new OA\Schema(type: 'string'),
+            ),
+            new OA\Parameter(
                 name: 'lines',
                 in: 'query',
                 description: 'Number of lines to show from the end of the logs. Use `all` to return all logs. `-1` remains available as a compatibility alias.',
@@ -412,11 +431,16 @@ class ServiceDatabasesController extends Controller
             return response()->json(['message' => 'Service database container is not running.'], 400);
         }
 
+        $timeRange = logTimeRangeFromRequest($request);
+        if ($timeRange instanceof JsonResponse) {
+            return $timeRange;
+        }
+        [$since, $until] = $timeRange;
         $lines = normalizeLogLines($request->query('lines'));
 
         return response()->json([
             'logs' => sanitizeLogsForExport(
-                getContainerLogs($server, $containerName, $lines),
+                getContainerLogs($server, $containerName, $lines, false, $since, $until),
                 EnvironmentVariable::logRedactionSecretsFor($serviceDatabase->service),
             ),
         ]);
